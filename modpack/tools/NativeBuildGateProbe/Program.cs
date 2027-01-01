@@ -8,6 +8,40 @@ using HarmonyLib;
 
 internal static class Program
 {
+    private static void CheckSimulationClock(Assembly game, Assembly mod)
+    {
+        Type timer = game.GetType("Controllers.Time.TimeController", true);
+        var tick = timer.GetMethod("CustomUpdate", Type.EmptyTypes);
+        var write = timer.GetProperty("GameplayDeltaTime").GetSetMethod(true);
+        var source = PatchProcessor.GetOriginalInstructions(tick, out _);
+        int index = source.FindIndex(step => step.Calls(write));
+        var clock = mod.GetType("IFZ.ModPack.NetClock", true);
+        var patch = clock.GetMethod("ClockSteps", BindingFlags.NonPublic | BindingFlags.Static);
+        var adjust = clock.GetMethod("AdjustGuestDelta");
+        if (patch == null || index < 2 || adjust?.ReturnType != typeof(float))
+            throw new InvalidDataException("missing guest simulation step hook");
+        List<CodeInstruction> Rewrite(List<CodeInstruction> input) =>
+            ((IEnumerable<CodeInstruction>)patch.Invoke(null, new object[] { input, tick })).ToList();
+        var result = Rewrite(source);
+        int day = source.FindIndex(i => i.Calls(timer.GetProperty("CurrentDayGameplaySeconds").GetGetMethod())) + 3;
+        if (result.Count != source.Count + 2 || !result[index].Calls(adjust)
+            || !result[day].Calls(clock.GetMethod("AdjustDayDelta"))
+            || !result.Where((step, i) => i != index && i != day).SequenceEqual(source)
+            || !Rewrite(result).SequenceEqual(result))
+            throw new InvalidDataException("guest clock changed native instructions or duplicated the simulation step");
+        var changed = new List<CodeInstruction>(source);
+        changed.RemoveAt(index - 1);
+        if (!Rewrite(changed).SequenceEqual(changed))
+            throw new InvalidDataException("guest clock must leave an unknown native delta expression alone");
+        var set = timer.GetMethod("SetCurrentDayGts", BindingFlags.NonPublic | BindingFlags.Static);
+        if (timer.GetProperty("GameplayTime")?.PropertyType != typeof(float)
+            || timer.GetProperty("CurrentDayGameplaySeconds")?.PropertyType != typeof(float)
+            || timer.GetProperty("DayLengthInSeconds")?.PropertyType != typeof(int)
+            || set == null || set.ReturnType != typeof(void) || set.GetParameters().Single().ParameterType != typeof(float))
+            throw new InvalidDataException("native day clock contract changed");
+        Console.WriteLine("PASS native simulation step: one simulation and one calendar correction, original instructions retained");
+    }
+
     private static int Main(string[] args)
     {
         if (args.Length < 1 || args.Length > 2) throw new ArgumentException("pass the repository root and optional managed directory");
@@ -20,6 +54,7 @@ internal static class Program
         };
         Assembly game = Assembly.LoadFrom(Path.Combine(managed, "Ifz.dll"));
         Assembly mod = Assembly.LoadFrom(Path.Combine(root, "modpack", "bin", "IFZ.ModPack.dll"));
+        CheckSimulationClock(game, mod);
         Type gates = mod.GetType("IFZ.ModPack.BuildPlacementGates", true);
         string[][] cases = {
             new[] { "Gameplay.Rebuilding.ValidatableStructure", "IsInValidPosition", "StructureRules", "2" },

@@ -1247,9 +1247,7 @@ namespace IFZ.ModPack
                 return;
             }
             _live = true;
-            _clock += Math.Max(0f, dt);
-            if (_clock < .1f) return;
-            _clock = 0f;
+            if (!NetCadence.Due(ref _clock, dt, .1f)) return;
             for (int i = Sensors.Count - 1; i >= 0; i--)
             {
                 Sensor sensor = Sensors[i];

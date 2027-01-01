@@ -15,8 +15,53 @@ internal static class LibDataChannelNativeRegressionTests
         IceCredentialsCannotDrift(check);
         SelectedCandidateIsClassifiedByTyp(check);
         NativeObjectsHaveBoundedLifecycle(check);
-        if (LibDataChannelRuntime.Available) NativeFailureRejectsPendingInput(check);
+        if (LibDataChannelRuntime.Available)
+        {
+            NativeFailureRejectsPendingInput(check);
+            NativeCallbackTiming(check);
+        }
         NativeLoopbackCarriesGameFrame(check);
+    }
+
+    private static void NativeCallbackTiming(Action<string, bool, string> check)
+    {
+        const BindingFlags callback = BindingFlags.Static | BindingFlags.NonPublic;
+        using (var peer = new LibDataChannelPeer(new List<string>()))
+        using (var channel = peer.CreateDataChannel("ifz-game"))
+        using (var link = new WebRtcDataChannelLink(channel, "host", 0x86UL))
+        using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+        {
+            byte[] packet = WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, 0x86UL, new byte[] { NetMsg.Command, 1 });
+            var bytes = GCHandle.Alloc(packet, GCHandleType.Pinned);
+            var target = GCHandle.Alloc(channel);
+            try
+            {
+                var ptr = GCHandle.ToIntPtr(target);
+                typeof(LibDataChannelDataChannel).GetMethod("OnOpen", callback).Invoke(null, new object[] { 0, ptr });
+                host.HostOn(link, 0);
+                typeof(NetSession).GetField("_phase", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(host, NetPhase.Active);
+                typeof(NetSession).GetProperty("WorldSynchronized").SetValue(host, true);
+                host.Tick(.01f);
+                int orders = 0, native = 0;
+                long receivedAt = 0;
+                host.OnCommand = m => { if (orders++ == 0) receivedAt = m.ReceivedAt; };
+                channel.Message += (data, count) => native++;
+                var onMessage = typeof(LibDataChannelDataChannel).GetMethod("OnMessage", callback);
+                var args = new object[] { 0, bytes.AddrOfPinnedObject(), packet.Length, ptr };
+                long start = Stopwatch.GetTimestamp();
+                for (int i = 0; i < 257; i++) onMessage.Invoke(null, args);
+                long end = Stopwatch.GetTimestamp();
+                host.PumpEarlyInput();
+                bool early = orders == 8 && native == 8 && start <= receivedAt && receivedAt <= end;
+                host.Tick(.37f); host.PumpLateInput();
+                bool bounded = orders == 32 && native == 256 && link.ReceiveRevision == 256;
+                host.PumpEarlyInput();
+                check("WebRTC native receive time: three polls retain callback time and one 256-event budget across a hitch",
+                    early && bounded && native == 257 && link.ReceiveRevision == 257 && orders == 40,
+                    "early=" + early + " bounded=" + bounded + " native=" + native + " orders=" + orders);
+            }
+            finally { bytes.Free(); target.Free(); }
+        }
     }
 
     private static void NativeRuntimeLoads(Action<string, bool, string> check)

@@ -14,6 +14,13 @@ internal static class NativeClockRegressionTests
         // to HourInt on the next CustomUpdate, after the two guest Apply calls.
         public static int HourInt { get; set; }
         public static float Speed { get; set; }
+        public static float SpeedMultiplier { get { return Speed; } }
+        public static int DayLengthInSeconds { get; set; }
+        public static float GameplayTime { get; set; }
+        public static float CurrentDayGameplaySeconds { get; private set; }
+        public static int Writes;
+        public static void SetCurrentDayGts(float value)
+        { CurrentDayGameplaySeconds = value; Hour = value * 24 / DayLengthInSeconds; Writes++; }
         public int SpeedEvents, DayEvents, HourEvents;
         public void SetDay(int day) { Day = day; DayEvents++; }
         public void SetHour(int hour) { Hour = hour; HourEvents++; }
@@ -98,11 +105,100 @@ internal static class NativeClockRegressionTests
                 "day events=" + native.DayEvents + " hour events=" + native.HourEvents);
 
             CheckMidnight(check, native);
+            CheckReplicaClock(check, native);
         }
         finally
         {
             foreach (KeyValuePair<FieldInfo, object> entry in saved) entry.Key.SetValue(null, entry.Value);
         }
+    }
+
+    private static void CheckReplicaClock(Action<string, bool, string> check, NativeClock native)
+    {
+        NativeClock.Day = 8; NativeClock.DayLengthInSeconds = 720; NativeClock.Speed = 7;
+        NativeClock.SetCurrentDayGts(300); NativeClock.Writes = native.DayEvents = native.HourEvents = 0;
+        NativeClock.GameplayTime = 14;
+        var payload = new NetWriter().I32(8).F32(304.375f).I32(720).F32(0f).F32(4000).Build();
+        NetClock.BindPrecision(typeof(NativeClock));
+        NetClock.Receive(new NetMessage(NetMsg.Clock, payload), 140f);
+        NetClock.Follow(8, 10, 7f);
+        NetClock.Apply(); NetClock.Apply();
+        check("精确校时：暂停落在房主日内秒，不被同批整点覆盖或重复触发事件",
+            NativeClock.Speed == 0 && NativeClock.CurrentDayGameplaySeconds == 304.375f && NativeClock.Writes == 1
+                && native.DayEvents == 0 && native.HourEvents == 0,
+            "speed=" + NativeClock.Speed + " seconds=" + NativeClock.CurrentDayGameplaySeconds + " writes=" + NativeClock.Writes);
+        CheckClockSteps(check);
+        CheckDayLength(check, native);
+    }
+
+    private static void CheckDayLength(Action<string, bool, string> check, NativeClock native)
+    {
+        // The native day changes on > length. Rounding the 14/13 scale before
+        // multiplying can turn a valid 24:00 snapshot into an early rollover.
+        NativeClock.DayLengthInSeconds = 840;
+        NativeClock.Day = 6;
+        native.DayEvents = 0;
+        var midnight = new NetWriter().I32(6).F32(780).I32(780).F32(0).F32(2500).Build();
+        NetClock.Receive(new NetMessage(NetMsg.Clock, midnight), 80);
+        NetClock.Apply();
+        check("客机模拟：不同日长的 24:00 精确落在本机日末，不因浮点舍入提前换日",
+            NativeClock.CurrentDayGameplaySeconds == 840 && NativeClock.Day == 6 && native.DayEvents == 0,
+            "seconds=" + NativeClock.CurrentDayGameplaySeconds.ToString("R"));
+        NetClock.ResetRoom();
+    }
+
+    private static void CheckClockSteps(Action<string, bool, string> check)
+    {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        long hz = System.Diagnostics.Stopwatch.Frequency;
+        float Step(float raw, long t) => NetClock.Step(raw, t);
+        void Sample(float seconds, float speed, int day = 8, float total = 4000)
+        {
+            var body = new NetWriter().I32(day).F32(seconds).I32(720).F32(speed).F32(total).Build();
+            NetClock.Receive(new NetMessage(NetMsg.Clock, body) { ReceivedAt = now }, 0f);
+            NetClock.Apply();
+        }
+        Sample(304.375f, 7);
+        NativeClock.GameplayTime = 14.5f;
+        NativeClock.SetCurrentDayGts(304.875f);
+        float ahead = Step(.07f, now + hz / 100);
+        NativeClock.GameplayTime = 13.625f;
+        NativeClock.SetCurrentDayGts(304f);
+        float behind = Step(.07f, now + hz / 100);
+        check("客机模拟：领先时减速、落后时加速，单步不越过原生上限",
+            ahead >= 0 && ahead < .07f && behind > .07f && behind <= .7f && Step(.7f, now + hz / 10) <= .7f,
+            "ahead=" + ahead + " behind=" + behind);
+        NativeClock.GameplayTime = 16.625f;
+        NativeClock.SetCurrentDayGts(307);
+        check("客机模拟：房主卡住或断流后不无限推演", Step(.07f, now + 4 * hz) == 0, "seconds=" + NativeClock.CurrentDayGameplaySeconds);
+        Sample(719.9f, 7, 8, 4415.5f);
+        NativeClock.GameplayTime = 429.585f;
+        NativeClock.SetCurrentDayGts(719.96f);
+        float beforeMidnight = Step(.7f, now + hz / 10);
+        float calendar = NetClock.DayStep(beforeMidnight, now + hz / 10);
+        check("客机模拟：房主未过午夜时，日历与推算的累计进度都不进入次日",
+            NativeClock.CurrentDayGameplaySeconds + calendar <= 720 && calendar > 0
+                && NativeClock.GameplayTime + beforeMidnight <= 429.601f,
+            "seconds=" + NativeClock.CurrentDayGameplaySeconds + " dt=" + beforeMidnight + " day dt=" + calendar);
+        Sample(2, 7, 9, 4418);
+        float recover = Step(.07f, now + hz / 100);
+        check("客机模拟：换日对齐以后仍追赶尚未执行的模拟，保持本机计时基准",
+            NativeClock.Day == 9 && NativeClock.GameplayTime == 429.585f && recover > .07f && recover < .7f,
+            "day=" + NativeClock.Day + " time=" + NativeClock.GameplayTime + " dt=" + recover);
+        // A reload resets the host's process-relative GameplayTime even on the same day.
+        Sample(1.125f, 0, 9, 0);
+        Sample(1.125f, 7, 9, 0);
+        float resumed = Step(.07f, now + hz / 50);
+        check("客机模拟：同日读档累计归零后从新锚点恢复，不写本机累计值",
+            NativeClock.GameplayTime == 429.585f && NativeClock.CurrentDayGameplaySeconds == 1.125f && resumed > 0 && resumed <= .1051f,
+            "time=" + NativeClock.GameplayTime + " dt=" + resumed);
+        Sample(643, 0, 6, 0);
+        Sample(643, 7, 6, 0);
+        check("客机模拟：回到旧日期后恢复模拟，暂停期间相等的累计值合法",
+            NativeClock.Day == 6 && NativeClock.CurrentDayGameplaySeconds == 643 && Step(.07f, now + hz / 50) > 0,
+            "day=" + NativeClock.Day + " time=" + NativeClock.GameplayTime);
+        NetClock.ResetRoom();
+        check("客机模拟：换房后不沿用上个房间的进度", Step(.07f, now + hz) == .07f && !NetClock.Following, "");
     }
 
     private static void CheckMidnight(Action<string, bool, string> check, NativeClock native)

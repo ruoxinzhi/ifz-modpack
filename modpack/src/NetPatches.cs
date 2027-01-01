@@ -185,16 +185,6 @@ namespace IFZ.ModPack
             get { return _hosting || (_session != null && _session.Active); }
         }
 
-        internal static bool CanUseFramePacing()
-        {
-            if (!_applied || _s == null || !SessionActive || _guestScenePending || _guestCityLoad != null
-                || !GameStarted() || SceneSwitching() || GameplayPersistence.NativeLoadInProgress) return false;
-            if (!_hosting) return _session.WorldSynchronized;
-            for (int i = 0; i < _hostSessions.Count; i++)
-                if (_hostSessions[i].Active && _hostSessions[i].WorldSynchronized) return true;
-            return false;
-        }
-
         public static bool Hosting { get { return _hosting; } }
         public static string NetworkLine(bool hosting)
         {
@@ -1489,12 +1479,6 @@ namespace IFZ.ModPack
         {
             DrainMainThreadWork();
             TrackCoopSaveSession();
-            if (NetFramePacing.Enabled)
-            {
-                NetFramePacing.Tick(CanUseFramePacing());
-                if (!NetFramePacing.Enabled && SessionActive && GameStarted() && !SceneSwitching())
-                    PushNotice("低延迟模式：" + NetFramePacing.Status, 6f);
-            }
             // Steam packets must be drained every frame in both roles: the links time out
             // and measure RTT here, and the host turns unknown senders into pending links.
             SteamP2P.Pump();
@@ -1593,6 +1577,7 @@ namespace IFZ.ModPack
             // Let the normal tick resolve pending disconnects and save transitions first.
             lock (MainThreadWorkGate)
                 if (!_postedWorkOpen || _postedWorkActive != 0 || _mainThreadWork.Count != 0) return;
+            SteamP2P.PumpInput(early);
             NetBuild.BeginReplicaBatch();
             try
             {
@@ -1703,6 +1688,7 @@ namespace IFZ.ModPack
 
             if (_hosting && GameplayPersistence.NativeSaveInProgress)
             {
+                BroadcastClock();
                 ModPackHud.SetNetLine("房主正在存档，世界暂时停顿…");
                 return;
             }
@@ -4279,6 +4265,7 @@ namespace IFZ.ModPack
 
         private static void ResetRoomTransient(bool clearInteraction = true)
         {
+            NetClock.ResetRoom();
             NetAssetVision.Reset();
             NetTradeConsent.Reset();
             NetTradeProtocol.Reset();
@@ -4335,7 +4322,6 @@ namespace IFZ.ModPack
         /// <summary>退出房间；玩家主动离开时不自动重连。</summary>
         private static void Leave(string reason, bool byPlayer = false, bool shutdown = false)
         {
-            NetFramePacing.Disable();
             bool dropped = IsDrop(reason);
             bool showRetry = dropped && !byPlayer && !_hosting && !GameStarted() && NetMenus.PanelOpen;
             bool guestSceneLoading = GuestSceneLoading();
@@ -4801,6 +4787,16 @@ namespace IFZ.ModPack
                 ModPackLog.Info("roster: " + NetPeerRegistry.Line()
                                 + " | pacts=" + NetPact.PairCount);
             };
+            s.BeginMovement = delegate(byte kind)
+            {
+                if (kind == NetMsg.Groups) NetGroups.BeginMovementBatch();
+                else NetUnits.BeginMovementBatch();
+            };
+            s.EndMovement = delegate(byte kind, bool apply)
+            {
+                if (kind == NetMsg.Groups) NetGroups.EndMovementBatch(apply);
+                else NetUnits.EndMovementBatch(apply);
+            };
             s.OnUnits += delegate(NetMessage m)
             {
                 List<UnitState> units = NetCmd.DecUnits(m.Payload);
@@ -4842,6 +4838,10 @@ namespace IFZ.ModPack
                     }
                     catch (Exception) { }
                 }
+            };
+            s.OnClock += delegate(NetMessage m)
+            {
+                if (!_hosting && ReferenceEquals(_session, s)) NetClock.Receive(m, s.RttMs);
             };
             s.OnSlowState += delegate(NetMessage m) { ApplySlowState(m); };
             s.OnCommand += delegate(NetMessage m)
@@ -4985,6 +4985,8 @@ namespace IFZ.ModPack
             yield return NetEnding.Report();
             string owner = NetRoom.OwnerOf(s);
             if (!string.IsNullOrEmpty(owner)) yield return NetTradeProtocol.Encode(owner);
+            NetMessage clock = NetClock.Capture();
+            if (clock != null) yield return clock;
             yield return new NetMessage(NetMsg.BaselineReady, new byte[0]);
         }
 
@@ -5451,16 +5453,24 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------- host broadcast
 
+        private static void BroadcastClock()
+        {
+            if (NetRoom.Count == 0) return;
+            NetMessage clock = NetClock.PollHost(System.Diagnostics.Stopwatch.GetTimestamp());
+            if (clock == null) return;
+            foreach (var peer in NetRoom.Snapshot)
+                if (peer.Session.Active && peer.Session.WorldSynchronized) peer.Session.SendTo(clock);
+        }
+
         private static void HostBroadcast(float dt)
         {
+            BroadcastClock();
             NetStructureOrders.Tick(dt, NetRoom.Broadcast);
             NetHost.AttributePlayerSquads();
             // Native events can create waves without SpawnSwarm. Bounded resync also
             // repairs pre-load packets and announces retired waves to every guest.
-            _hordeClock += dt;
-            if (_hordeClock >= 0.5f)
+            if (NetCadence.Due(ref _hordeClock, dt, .5f))
             {
-                _hordeClock = 0f;
                 foreach (WaveState wave in NetHorde.Collect(true))
                     NetRoom.Broadcast(NetCmd.EncWave(wave));
                 NetRoom.Broadcast(NetHorde.CollectVirtualGroups());
@@ -5885,9 +5895,8 @@ namespace IFZ.ModPack
         private static void SyncBuildings(float dt)
         {
             if (!_hosting || !NetSync.Bound) return;
-            _syncClock += dt;
-            if (_syncClock < (_syncUrgent ? 0.1f : 0.5f)) return;
-            _syncClock = 0f;
+            if (!NetCadence.Due(ref _syncClock, dt, _syncUrgent ? .1f : .5f)) return;
+            if (_syncUrgent) _syncClock = 0f;
             _syncUrgent = false;
             List<WorldBuilding> now = NetSync.Scan();
             if (!_syncSeeded)

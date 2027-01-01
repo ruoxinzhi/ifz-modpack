@@ -55,7 +55,6 @@ namespace IFZ.ModPack
         private const int ControlReserveBytes = 2048;
         private const int MaxChunksPerTick = 32;
         private int _remainingChunks = MaxChunksPerTick;
-        private bool _heldWorldChunk;
         private int _incomingLeft;
         private const float PingInterval = 1f;
         private const float ReassemblyTimeout = 15f;
@@ -69,6 +68,7 @@ namespace IFZ.ModPack
             public byte[] Bytes;
             public int Count;
             public bool Fast;
+            public long ReceivedAt;
         }
 
         private sealed class Outgoing
@@ -124,7 +124,7 @@ namespace IFZ.ModPack
         private int _receiveRevision;
         private byte _nextReliableStreamId = 1;
         private byte _nextFastStreamId = 1;
-        private float _pingCountdown;
+        private float _pingElapsed;
         private ushort _pingId;
         private bool _pingQueued;
         private uint _nextFastSequence = 1;
@@ -168,7 +168,6 @@ namespace IFZ.ModPack
                 _closed = true;
                 _dropNotified = true;
             }
-            _pingCountdown = PingInterval;
             _channel.Message += OnChannelMessage;
             _channel.ClosedEvent += OnChannelClosed;
             if (fastChannel != null) AttachFast(fastChannel);
@@ -454,21 +453,21 @@ namespace IFZ.ModPack
         // this frame's remaining sends without pumping the inbox or bulk stream.
         internal void FlushPlayerInput(int chunks = 1)
         {
-            FlushOutgoing(true, chunks);
+            FlushOutgoing(true, chunks, controlOnly: true);
         }
 
+        // HostBroadcast queues state after FinishTick. Send it with this frame's
+        // remaining slots, still choosing a late receipt before any world data.
         internal void FlushLateInput(int limit)
         {
-            // A held slot is the last one in this frame. Reuse it for world
-            // traffic if no late receipt arrived; never grant a second budget.
-            FlushOutgoing(true, _heldWorldChunk ? 0 : limit);
+            FlushOutgoing(true, limit);
         }
 
-        private void FlushOutgoing(bool frameBudget = false, int controlLimit = 0, bool reserveLate = false)
+        private void FlushOutgoing(bool frameBudget = false, int limit = MaxChunksPerTick,
+            bool controlOnly = false, bool reserveLate = false)
         {
-            int chunks = 0;
             bool skipBlockedUrgent = false;
-            while (chunks < (controlLimit > 0 ? controlLimit : MaxChunksPerTick))
+            while (limit-- > 0)
             {
                 Outgoing frame = null;
                 Queue<Outgoing> queue = null;
@@ -486,7 +485,7 @@ namespace IFZ.ModPack
                     {
                         if (_closed || _sendPacket == null) return;
                         if (frameBudget && _remainingChunks <= 0) return;
-                        if (controlLimit > 0 && _urgentOutgoing.Count == 0) return;
+                        if (controlOnly && _urgentOutgoing.Count == 0) return;
                         bool fastOpen = FastChannelOpenLocked();
                         if (!fastOpen && _fastOutgoing.Count > 0) DropFastOutgoingLocked();
                         if (_urgentOutgoing.Count > 0 && !skipBlockedUrgent)
@@ -502,11 +501,7 @@ namespace IFZ.ModPack
                             queue = _outgoing; channel = _channel;
                         }
                         if (queue.Count == 0) return;
-                        if (reserveLate && _remainingChunks == 1 && queue != _urgentOutgoing)
-                        {
-                            _heldWorldChunk = true;
-                            return;
-                        }
+                        if (reserveLate && _remainingChunks == 1 && queue != _urgentOutgoing) return;
                         if (frameBudget) _remainingChunks--;
                         frame = queue.Peek();
                         fastFrame = frame.Fast;
@@ -566,7 +561,6 @@ namespace IFZ.ModPack
                         if (fastFrame)
                         {
                             lock (_gate) DropFastOutgoingLocked();
-                            chunks++;
                             continue;
                         }
                         return;
@@ -576,12 +570,11 @@ namespace IFZ.ModPack
                         if (fastFrame)
                         {
                             lock (_gate) DropFastOutgoingLocked();
-                            chunks++;
                             continue;
                         }
                         bool canSkipBlockedUrgent = false;
                         lock (_gate)
-                            canSkipBlockedUrgent = controlLimit == 0 && queue == _urgentOutgoing
+                            canSkipBlockedUrgent = !controlOnly && queue == _urgentOutgoing
                                 && _fastOutgoing.Count > 0 && FastChannelOpenLocked();
                         if (canSkipBlockedUrgent)
                         {
@@ -637,12 +630,10 @@ namespace IFZ.ModPack
                     if (fastFrame)
                     {
                         lock (_gate) DropFastOutgoingLocked();
-                        chunks++;
                         continue;
                     }
                     return;
                 }
-                chunks++;
             }
         }
 
@@ -689,7 +680,10 @@ namespace IFZ.ModPack
                 }
                 byte[] copy = new byte[count];
                 Buffer.BlockCopy(bytes, 0, copy, 0, count);
-                _incoming.Enqueue(new Incoming { Bytes = copy, Count = count, Fast = fast });
+                var native = (fast ? _fastChannel : _channel) as LibDataChannelDataChannel;
+                long receivedAt = native == null ? 0 : native.MessageReceivedAt;
+                _incoming.Enqueue(new Incoming { Bytes = copy, Count = count, Fast = fast,
+                    ReceivedAt = receivedAt != 0 ? receivedAt : Stopwatch.GetTimestamp() });
                 _pendingIncomingBytes += count;
             }
             FlushDropNotification();
@@ -747,13 +741,16 @@ namespace IFZ.ModPack
 
         // NetSession dispatches between these two phases, so a command can be
         // received and acknowledged without waiting for another Unity update.
-        internal void PumpIncoming(int lateLimit = 0)
+        internal void PumpIncoming() { PumpIncoming(0, beginFrame: true); }
+
+        // Only the first poll replenishes the budgets. Input windows poll the
+        // reliable channel; the regular poll also drives the fast channel once.
+        internal void PumpIncoming(int inputLimit, bool beginFrame = false)
         {
             if ((_closed && !_draining) || Volatile.Read(ref _disposed) != 0) return;
-            if (lateLimit == 0)
+            if (beginFrame)
             {
                 _remainingChunks = MaxChunksPerTick;
-                _heldWorldChunk = false;
                 _incomingLeft = 256;
             }
             else if (_incomingLeft <= 0) return;
@@ -763,14 +760,18 @@ namespace IFZ.ModPack
                 lock (_nativeGate)
                 {
                     if (_closed || Volatile.Read(ref _disposed) != 0) return;
-                    if (lateLimit > 0 && pump is LibDataChannelDataChannel native) native.DrainEvents(lateLimit);
+                    if (pump is LibDataChannelDataChannel native)
+                    {
+                        if (beginFrame) native.BeginFrame();
+                        native.DrainEvents(inputLimit > 0 ? inputLimit : _incomingLeft);
+                    }
                     else pump.Tick();
                 }
                 if (_closed) FlushDropNotification();
             }
-            if (lateLimit > 0 || _closed)
+            if (inputLimit > 0 || _closed)
             {
-                DrainIncoming(lateLimit > 0 ? lateLimit : _incomingLeft);
+                DrainIncoming(inputLimit > 0 ? inputLimit : _incomingLeft);
                 return;
             }
             IWebRtcDataChannel fastPump;
@@ -791,10 +792,8 @@ namespace IFZ.ModPack
         {
             if (_closed || Volatile.Read(ref _disposed) != 0) return;
             ExpireAssemblies(unscaledDt);
-            _pingCountdown -= unscaledDt;
-            if (_pingCountdown <= 0f)
+            if (NetCadence.Due(ref _pingElapsed, unscaledDt, PingInterval))
             {
-                _pingCountdown = PingInterval;
                 ushort id = unchecked((ushort)(_pingId + 1));
                 if (TrySend(NetMessage.Ping(id))) _pingId = id;
             }
@@ -817,7 +816,7 @@ namespace IFZ.ModPack
                     _pendingIncomingBytes -= packet.Count;
                 }
                 _incomingLeft--;
-                bool keepGoing = ConsumeChunk(packet.Bytes, packet.Count, packet.Fast);
+                bool keepGoing = ConsumeChunk(packet.Bytes, packet.Count, packet.Fast, packet.ReceivedAt);
                 FlushDropNotification();
                 if (!keepGoing) break;
             }
@@ -826,7 +825,7 @@ namespace IFZ.ModPack
                     if (_incoming.Count == 0) ClearFragmentsLocked();
         }
 
-        private bool ConsumeChunk(byte[] packet, int length, bool fast)
+        private bool ConsumeChunk(byte[] packet, int length, bool fast, long receivedAt)
         {
             int header = fast ? FastChunkHeader : ChunkHeader;
             int chunkPayload = fast ? _fastChunkPayloadBytes : _chunkPayloadBytes;
@@ -995,6 +994,8 @@ namespace IFZ.ModPack
                             _assemblies.Remove(assemblyKey);
                             _assemblyBytes -= assembly.Bytes;
                             NetMessage message = new NetMessage(type, payload);
+                            if (type == NetMsg.Command || type == NetMsg.CmdResult || type == NetMsg.Clock || type == NetMsg.Pong)
+                                message.ReceivedAt = receivedAt;
                             bool deliver = true;
                             if (assembly.Fast)
                             {
@@ -1141,14 +1142,13 @@ namespace IFZ.ModPack
                 _queuedMessageBytes -= bytes;
                 _bufferedBytes -= bytes;
             }
+            if (message.Type == NetMsg.Pong) _roundTrips.ReceivePong(_pings, message);
             return true;
         }
 
         public void OnPong(ushort id)
         {
-            long sent;
-            if (!_pings.TryRemove(id, out sent)) return;
-            _roundTrips.Record((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
+            _roundTrips.RecordPong(_pings, id, Stopwatch.GetTimestamp());
         }
 
         public void Abort(string reason)

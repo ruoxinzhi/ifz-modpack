@@ -94,8 +94,236 @@ internal static class WebRtcDataChannelRegressionTests
         NativeCallbackCanReenterDuringSend(check);
         SessionPumpsHandshake(check);
         NoExtraFrameForNetworkDispatch(check);
+        InputWindows(check);
+        ClockAndPongTiming(check);
+        IndependentFrameHitches(check);
         LateOrderDispatch(check);
         LateOrderDuringWorldTransfer(check);
+    }
+
+    // Simulated milliseconds, independent of test-machine speed. Each player
+    // changes render cadence halfway through; stalls fall on opposite sides of
+    // Update. The other player and the reliable wire keep running throughout.
+    private static byte[] FrameSchedule(bool host)
+    {
+        var fast = new[] { 4, 7, 15, 9, 5, 7, 4, 11, 16, 8 };
+        var slow = new[] { 73, 31, 48, 88, 22, 36, 54, 58, 62, 25 };
+        var schedule = new byte[6000];
+        int hitchAt = host ? 1400 : 3600;
+        for (int start = host ? 0 : 3, n = 0; start < 5400; n++)
+        {
+            int[] profile = (start < 2500) == host ? fast : slow;
+            int frame = profile[n % profile.Length], update = start + frame / 3;
+            if (start <= hitchAt && start + frame > hitchAt)
+            {
+                frame += host ? 347 : 483;
+                if (!host) update += 483;
+            }
+            schedule[start] = 1;
+            schedule[update] = 2;
+            schedule[start + frame - 1] = 3;
+            start += frame;
+        }
+        return schedule;
+    }
+
+    private static void IndependentFrameHitches(Action<string, bool, string> check)
+    {
+        var room = FrameSchedule(true); var player = FrameSchedule(false);
+        int[] ackAge = new int[2], clockAge = new int[2];
+        int early = 0, late = 0, orders = 0, clocks = 0;
+        bool ordered = true;
+        for (int mode = 0; mode < 2; mode++)
+        {
+            var a = new FakeChannel(); var b = new FakeChannel();
+            using (var client = new WebRtcDataChannelLink(a, "host", 0x98UL))
+            using (var server = new WebRtcDataChannelLink(b, "host", 0x98UL))
+            using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+            using (var guest = new NetSession(NetRole.Client, ModPackInfo.Version) { Diagnostic = true })
+            {
+                host.HostOn(server, 0); guest.JoinOn(client, 0);
+                const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+                foreach (var s in new[] { host, guest })
+                {
+                    typeof(NetSession).GetField("_phase", hidden).SetValue(s, NetPhase.Active);
+                    typeof(NetSession).GetProperty("WorldSynchronized").SetValue(s, true);
+                }
+                typeof(NetSession).GetField("_worldReadySent", hidden).SetValue(guest, true);
+                var orderAt = new List<int>(); var clockAt = new List<int>();
+                int now = 0, received = 0, acked = 0, synced = 0;
+                host.OnCommand = m =>
+                {
+                    ushort id = new NetReader(m.Payload).U16();
+                    ordered &= id == ++received;
+                    if (room[now] == 1) early++;
+                    if (room[now] == 3) late++;
+                    host.SendTo(NetCmd.EncResult(id, true, "ok"));
+                };
+                guest.OnCmdResult = m =>
+                {
+                    ordered &= new NetReader(m.Payload).U16() == acked + 1;
+                    ackAge[mode] += now - orderAt[acked++];
+                };
+                guest.OnClock = m =>
+                {
+                    var r = new NetReader(m.Payload);
+                    ordered &= r.I32() == 3 && r.F32() == clockAt[synced] * .001f;
+                    clockAge[mode] += now - clockAt[synced++];
+                };
+                var toHost = new Queue<(int due, byte[] packet)>();
+                var toGuest = new Queue<(int due, byte[] packet)>();
+                int nextHost = 0, nextGuest = 0, upstream = 0, downstream = 0;
+                int lastHost = 0, lastGuest = 0, nextOrder = 0, nextClock = 0;
+                for (; now < room.Length; now++)
+                {
+                    while (toHost.Count > 0 && toHost.Peek().due <= now) b.Push(toHost.Dequeue().packet);
+                    while (toGuest.Count > 0 && toGuest.Peek().due <= now) a.Push(toGuest.Dequeue().packet);
+                    if (room[now] == 2)
+                    {
+                        host.Tick((now - lastHost) * .001f); lastHost = now;
+                        if (now < 4800 && now >= nextClock)
+                        {
+                            nextClock = now + 200; clockAt.Add(now);
+                            host.SendTo(new NetMessage(NetMsg.Clock, new NetWriter()
+                                .I32(3).F32(now * .001f).I32(600).F32(1f).F32(100f + now * .001f).Build()));
+                        }
+                    }
+                    else if (mode == 1 && room[now] == 1) host.PumpEarlyInput();
+                    else if (mode == 1 && room[now] == 3) host.PumpLateInput();
+                    if (player[now] == 2)
+                    {
+                        guest.Tick((now - lastGuest) * .001f); lastGuest = now;
+                        if (now < 4800 && now >= nextOrder)
+                        {
+                            nextOrder = now + 47; orderAt.Add(now);
+                            guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, (ushort)orderAt.Count));
+                        }
+                    }
+                    else if (mode == 1 && player[now] == 1) guest.PumpEarlyInput();
+                    else if (mode == 1 && player[now] == 3) guest.PumpLateInput();
+                    // Replay the same asymmetric jitter per packet in both runs;
+                    // later packets cannot overtake an earlier reliable one.
+                    foreach (var p in a.Sent) toHost.Enqueue((nextHost = Math.Max(nextHost, now + 5 + upstream++ * 7 % 13), p));
+                    foreach (var p in b.Sent) toGuest.Enqueue((nextGuest = Math.Max(nextGuest, now + 8 + downstream++ * 11 % 17), p));
+                    a.Sent.Clear(); b.Sent.Clear();
+                }
+                ordered &= host.Active && guest.Active && received == orderAt.Count && acked == received && synced == clockAt.Count;
+                if (mode == 0) { orders = received; clocks = synced; }
+                else ordered &= received == orders && synced == clocks;
+            }
+        }
+        check("WebRTC independent hitch: early and late input reduce total simulated wait for both orders and clocks",
+            ordered && early > 0 && late > 0 && ackAge[1] < ackAge[0] && clockAge[1] < clockAge[0],
+            "orders=" + orders + " early=" + early + " late=" + late + " totalAckMs=" + string.Join("/", ackAge)
+            + " clocks=" + clocks + " totalClockMs=" + string.Join("/", clockAge) + " ordered=" + ordered);
+    }
+
+    private static void ClockAndPongTiming(Action<string, bool, string> check)
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var wire = new FakeChannel();
+        using (var link = new WebRtcDataChannelLink(wire, "host", 0x97UL))
+        using (var guest = new NetSession(NetRole.Client, ModPackInfo.Version) { Diagnostic = true })
+        {
+            guest.JoinOn(link, 0);
+            typeof(NetSession).GetField("_phase", hidden).SetValue(guest, NetPhase.Active);
+            typeof(NetSession).GetField("_worldReadySent", hidden).SetValue(guest, true);
+            typeof(NetSession).GetProperty("WorldSynchronized").SetValue(guest, true);
+            NetMessage clock = null, pong = null;
+            bool clockFirst = false, acked = false, snapshot = false;
+            guest.OnClock = m => { clock = m; clockFirst = guest.RttMs < 0; ((INetOrderedInbox)link).TryPeek(out pong); };
+            guest.OnCmdResult = m => acked = clockFirst && guest.RttMs >= 0;
+            guest.OnSnapshot = m => snapshot = true;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            guest.Tick(1.01f);
+            wire.Push(WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, 0x97UL,
+                new NetWriter().U8(NetMsg.Clock).I32(3).F32(10f).I32(600).F32(1f).F32(100f).Build()));
+            wire.Push(WebRtcDataChannelLink.BuildTestChunk(2, 0, 1, 0x97UL, new byte[] { NetMsg.Pong, 1, 0 }));
+            wire.Push(WebRtcDataChannelLink.BuildTestChunk(3, 0, 1, 0x97UL, new byte[] { NetMsg.CmdResult, 1, 0, 1 }));
+            wire.Push(WebRtcDataChannelLink.BuildTestChunk(4, 0, 1, 0x97UL, new byte[] { NetMsg.Snapshot, 1 }));
+            long stop = System.Diagnostics.Stopwatch.GetTimestamp();
+            guest.PumpEarlyInput();
+            bool early = acked && !snapshot;
+            guest.Tick(.31f);
+            check("WebRTC receive time: early clock, Pong and receipt stay ordered; world data waits for Tick",
+                early && snapshot && clock != null && pong != null && pong.Type == NetMsg.Pong && pong.HeartbeatHandled
+                && start <= clock.ReceivedAt && clock.ReceivedAt <= pong.ReceivedAt && pong.ReceivedAt <= stop
+                && guest.RttMs >= 0 && guest.RttMs <= (stop - start) * 1000d / System.Diagnostics.Stopwatch.Frequency + .001,
+                "early=" + early + " acked=" + acked + " rtt=" + guest.RttMs + " reason=" + guest.Reason);
+        }
+    }
+
+    private static void InputWindows(Action<string, bool, string> check)
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var a = new FakeChannel(); var b = new FakeChannel();
+        using (var client = new WebRtcDataChannelLink(a, "host", 0x95UL))
+        using (var server = new WebRtcDataChannelLink(b, "host", 0x95UL))
+        using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+        using (var guest = new NetSession(NetRole.Client, ModPackInfo.Version) { Diagnostic = true })
+        {
+            host.HostOn(server, 0); guest.JoinOn(client, 0);
+            foreach (var s in new[] { host, guest })
+            {
+                typeof(NetSession).GetField("_phase", hidden).SetValue(s, NetPhase.Active);
+                typeof(NetSession).GetProperty("WorldSynchronized").SetValue(s, true);
+            }
+            typeof(NetSession).GetField("_worldReadySent", hidden).SetValue(guest, true);
+            int orders = 0, receipts = 0, applied = 0;
+            long orderAt = 0, receiptAt = 0;
+            guest.ApplyPendingWorld = dt => { applied++; return true; };
+            host.OnCommand = m => { orders++; orderAt = m.ReceivedAt; host.SendTo(NetCmd.EncResult(1, true, "ok")); };
+            guest.OnCmdResult = m => { receipts++; receiptAt = m.ReceivedAt; };
+            guest.Tick(.01f); host.Tick(.01f);
+            guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, 1));
+            long before = System.Diagnostics.Stopwatch.GetTimestamp();
+            b.OnNextPump = a.Sent[0];
+            host.PumpEarlyInput(); host.PumpEarlyInput();
+            if (b.Sent.Count > 0) a.OnNextPump = b.Sent[0];
+            guest.PumpEarlyInput(); guest.PumpEarlyInput();
+            check("WebRTC early input: the first poll dispatches the order and its receipt without rerunning game work",
+                orders == 1 && receipts == 1 && applied == 1 && b.Pumps == 2 && a.Pumps == 2
+                && orderAt >= before && receiptAt >= orderAt, "orders=" + orders + " receipts=" + receipts + " applied=" + applied);
+            guest.Tick(.01f); host.Tick(.01f);
+            a.Sent.Clear(); b.Sent.Clear();
+            for (int i = 0; i < 20; i++) host.SendTo(new NetMessage(NetMsg.Snapshot, new byte[] { (byte)i }));
+            host.PumpLateInput(); host.PumpLateInput();
+            bool sameFrame = b.Sent.Count == 8;
+            host.Tick(.01f);
+            check("WebRTC late output: state generated after Update uses one bounded window, then resumes in order",
+                sameFrame && b.Sent.Count == 20 && b.Sent[19][WebRtcDataChannelLink.ChunkHeader + 1] == 19,
+                "sameFrame=" + sameFrame + " total=" + b.Sent.Count);
+            b.Sent.Clear();
+            guest.Tick(.01f);
+            for (int i = 0; i < 32; i++) guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, (ushort)(10 + i)));
+            guest.Tick(.01f); guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, 50));
+            foreach (var packet in a.Sent) b.Push(packet);
+            int start = orders;
+            host.PumpEarlyInput(); host.PumpEarlyInput();
+            bool early = orders == start + 8 && b.Sent.Count == 8;
+            host.Tick(.53f); host.PumpLateInput();
+            bool bounded = orders == start + 32 && b.Sent.Count == 32;
+            host.PumpEarlyInput();
+            check("WebRTC three polls: a hitch still allows only eight early dispatches and 32 total orders/replies per frame",
+                early && bounded && orders == start + 33 && b.Sent.Count == 33,
+                "early=" + early + " bounded=" + bounded + " orders=" + (orders - start) + " sent=" + b.Sent.Count);
+            // One order was handled in this frame's early window. Spend the
+            // remaining 31 dispatch slots without spending the send slots.
+            host.OnCommand = m => orders++;
+            a.Sent.Clear(); b.Sent.Clear();
+            guest.Tick(.01f);
+            for (int i = 0; i < 32; i++) guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, (ushort)(60 + i)));
+            foreach (var packet in a.Sent) b.Push(packet);
+            host.Tick(.04f);
+            host.SendTo(new NetMessage(NetMsg.Snapshot, new byte[] { 99 }));
+            host.PumpLateInput();
+            bool sent = b.Sent.Count == 1 && b.Sent[0][WebRtcDataChannelLink.ChunkHeader] == NetMsg.Snapshot;
+            bool held = orders == start + 64 && server.HasPendingMessages;
+            host.PumpEarlyInput();
+            check("WebRTC late output: exhausted dispatch slots preserve a pending order without blocking post-Update state",
+                sent && held && orders == start + 65 && !server.HasPendingMessages,
+                "sent=" + sent + " held=" + held + " orders=" + (orders - start));
+        }
     }
 
     private static void SlowBaselineReceiver(Action<string, bool, string> check, bool legacy, int total = 9000, int guestRate = 30)
@@ -241,6 +469,19 @@ internal static class WebRtcDataChannelRegressionTests
 
     private static void NoExtraFrameForNetworkDispatch(Action<string, bool, string> check)
     {
+        var probes = new FakeChannel();
+        using (var probe = new WebRtcDataChannelLink(probes, "host", 0x90UL))
+        {
+            probe.Tick(.91f);
+            bool quiet = probes.Sent.Count == 0;
+            probe.Tick(.21f); probe.Tick(.91f);
+            int regular = probes.Sent.Count;
+            probe.Tick(3.95f); probe.Tick(.08f);
+            check("WebRTC: uneven frames retain both heartbeat deadlines; a long stall sends only one probe",
+                quiet && regular == 2 && probes.Sent.Count == 3
+                && probes.Sent[2][WebRtcDataChannelLink.ChunkHeader] == NetMsg.Ping,
+                "before stall=" + regular + " total=" + probes.Sent.Count);
+        }
         var wire = new FakeChannel();
         var peer = new FakeChannel();
         using (var link = new WebRtcDataChannelLink(wire, "host", 0x91UL))

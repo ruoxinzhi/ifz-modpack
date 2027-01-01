@@ -55,6 +55,25 @@ namespace IFZ.ModPack
         private double _peak;
         internal volatile float SmoothedMs = -1f, LastMs = -1f;
 
+        // Steam and RTC have one main-thread consumer. Preserve the inbox order
+        // but stop the RTT clock when the reply reached this machine, before a
+        // hitch or an earlier state message delayed dispatch.
+        internal void ReceivePong(ConcurrentDictionary<ushort, long> pings, NetMessage message)
+        {
+            if (message.Payload.Length != 2 || message.ReceivedAt == 0) return;
+            message.HeartbeatHandled = true;
+            ushort id = (ushort)(message.Payload[0] | message.Payload[1] << 8);
+            RecordPong(pings, id, message.ReceivedAt);
+        }
+
+        internal void RecordPong(ConcurrentDictionary<ushort, long> pings, ushort id, long receivedAt)
+        {
+            long sent;
+            // A delayed reply must not consume a newer ping after ID wrap.
+            if (pings.TryGetValue(id, out sent) && receivedAt >= sent && pings.TryRemove(id, out sent))
+                Record((receivedAt - sent) * 1000d / Stopwatch.Frequency);
+        }
+
         internal void Record(double ms)
         {
             lock (_gate)
@@ -139,8 +158,9 @@ namespace IFZ.ModPack
         private volatile string _remoteAddress = "";
 
         // ---- heartbeat / latency ----
-        private float _pingInterval = 1f;
-        private float _pingCountdown;
+        // The session grants a short window; the writer alone schedules probes.
+        private long _pingLeaseUntil;
+        private long _nextPingAt;
         private ushort _pingId;
         private readonly ConcurrentDictionary<ushort, long> _pings =
             new ConcurrentDictionary<ushort, long>();
@@ -751,11 +771,13 @@ namespace IFZ.ModPack
                 {
                     NetMessage large = null;
                     bool closing;
+                    int waitMs;
                     int batchBytes = 0;
                     int batchFrames = 0;
                     lock (_outboxGate)
                     {
                         closing = _closing;
+                        waitMs = closing ? Timeout.Infinite : SchedulePingLocked();
                         while (batchFrames < MaxCoalescedFrames)
                         {
                             NetMessage frame = TakeFrameLocked(ref burst,
@@ -786,7 +808,7 @@ namespace IFZ.ModPack
                             catch (Exception) { Dispose(); }
                             return;
                         }
-                        _outboxReady.WaitOne();
+                        _outboxReady.WaitOne(waitMs);
                         continue;
                     }
                     try
@@ -888,7 +910,7 @@ namespace IFZ.ModPack
                     byte[] payload = new byte[total - 1];
                     if (payload.Length > 0) ReadExact(payload, payload.Length);
                     var message = new NetMessage(type, payload);
-                    if (type == NetMsg.Command || type == NetMsg.CmdResult)
+                    if (type == NetMsg.Command || type == NetMsg.CmdResult || type == NetMsg.Clock)
                         message.ReceivedAt = Stopwatch.GetTimestamp();
                     // Only fixed-size heartbeats are safe on this worker. Keep their
                     // inbox entries for session liveness and malformed-frame checks.
@@ -976,18 +998,34 @@ namespace IFZ.ModPack
             }
         }
 
-        /// <summary>Main-thread heartbeat: call every frame with unscaled seconds.</summary>
+        /// <summary>Renew only while the session permits heartbeats, never for an idle relay slot.</summary>
         public void Tick(float unscaledDt)
         {
-            if (!_connected || _closed) return;
-            _pingCountdown -= unscaledDt;
-            if (_pingCountdown <= 0f)
+            if (!_connected || _closed || _closing) return;
+            long now = Stopwatch.GetTimestamp();
+            long previous = Interlocked.Exchange(ref _pingLeaseUntil, now + 3L * Stopwatch.Frequency);
+            if (previous == 0)
+                lock (_outboxGate) SignalWriterLocked();
+        }
+
+        private int SchedulePingLocked()
+        {
+            long now = Stopwatch.GetTimestamp();
+            long lease = Interlocked.Read(ref _pingLeaseUntil);
+            // Publish sleep before waiting. A renewal racing the deadline either
+            // prevents this transition or sees zero and wakes the writer.
+            if (lease == 0 || (lease <= now &&
+                Interlocked.CompareExchange(ref _pingLeaseUntil, 0, lease) == lease))
+                return Timeout.Infinite;
+            if (_nextPingAt <= now)
             {
-                _pingCountdown = _pingInterval;
+                // Skip missed intervals and full queues. Never accumulate probes
+                // during a long stall or disconnect a peer over an optional sample.
+                _nextPingAt = now + Stopwatch.Frequency;
                 ushort id = ++_pingId;
-                _pings[id] = Stopwatch.GetTimestamp();
-                Send(NetMessage.Ping(id));
+                if (TrySend(NetMessage.Ping(id))) _pings[id] = now;
             }
+            return (int)(((_nextPingAt - now) * 1000L + Stopwatch.Frequency - 1) / Stopwatch.Frequency);
         }
 
         /// <summary>A pong came back: fold it into the smoothed RTT.</summary>

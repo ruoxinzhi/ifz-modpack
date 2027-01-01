@@ -355,22 +355,7 @@ namespace UnityEngine.Rendering
 {
     public static class OnDemandRendering
     {
-        private static int _interval = 1;
-        internal static bool FailNextIntervalWrite;
-        internal static bool SkipNextIntervalWrite;
-
-        public static int renderFrameInterval
-        {
-            get { return _interval; }
-            set
-            {
-                if (SkipNextIntervalWrite) { SkipNextIntervalWrite = false; return; }
-                _interval = value;
-                if (!FailNextIntervalWrite) return;
-                FailNextIntervalWrite = false;
-                throw new InvalidOperationException("simulated render interval failure");
-            }
-        }
+        public static int renderFrameInterval { get; set; } = 1;
     }
 }
 

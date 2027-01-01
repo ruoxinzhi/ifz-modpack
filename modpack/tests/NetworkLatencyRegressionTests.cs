@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Threading;
 using IFZ.ModPack;
 using UnityEngine;
+using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 
 internal static class NetworkLatencyRegressionTests
@@ -35,6 +36,7 @@ internal static class NetworkLatencyRegressionTests
         EarlyTcpOrders(check);
         LateTcpOrders(check);
         HostRelayOrderUsesMeasuredLatency(check);
+        StalledGuestMotion(check);
         GroupDelivery(check);
         ResidentDelivery(check);
         CombatDelivery(check);
@@ -230,7 +232,8 @@ internal static class NetworkLatencyRegressionTests
         listener.Start();
         try
         {
-            using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches),
+            using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(Application),
+                typeof(QualitySettings), typeof(OnDemandRendering), typeof(PlayerPrefs),
                 typeof(ZenjectExtensions.Installers.GameInitializer), typeof(ZenjectExtensions.Installers.ScenesManager)))
             using (var client = NetLink.Connect("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port))
             using (var socket = NetLink.Accepted(listener.AcceptTcpClient()))
@@ -248,6 +251,10 @@ internal static class NetworkLatencyRegressionTests
                 Set(typeof(NetPatches), "_applied", true);
                 var peers = (List<NetSession>)typeof(NetPatches).GetField("_hostSessions", Hidden).GetValue(null);
                 peers.Clear(); peers.Add(host);
+                Application.targetFrameRate = 30;
+                QualitySettings.vSyncCount = 0;
+                OnDemandRendering.renderFrameInterval = 1;
+                PlayerPrefs.SetInt("FrameRateTarget", 75);
                 int commands = 0, thread = 0;
                 long received = 0;
                 host.OnCommand = msg => {
@@ -268,15 +275,11 @@ internal static class NetworkLatencyRegressionTests
                 late.Invoke(runner, null);
                 ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
                 ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
-                bool pacingBlocked = !NetPatches.CanUseFramePacing();
                 late.Invoke(runner, null);
                 ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
                 synced.SetValue(host, false);
-                pacingBlocked &= !NetPatches.CanUseFramePacing();
                 late.Invoke(runner, null);
                 synced.SetValue(host, true);
-                check("Frame pacing: a host needs a synchronized player in a stable city",
-                    pacingBlocked && NetPatches.CanUseFramePacing(), "blocked=" + pacingBlocked);
                 Set(typeof(NetPatches), "_nativeSavesInProgress", 1);
                 late.Invoke(runner, null);
                 Set(typeof(NetPatches), "_nativeSavesInProgress", 0);
@@ -297,8 +300,20 @@ internal static class NetworkLatencyRegressionTests
                     "commands=" + commands + " ack=" + ack);
                 check("Late input: TCP receive timestamp precedes main thread dispatch",
                     received >= start && received <= queued, "timestamp=" + received);
+                check("TCP display: a synchronized player keeps the 30 FPS cap and render cadence",
+                    Application.targetFrameRate == 30 && QualitySettings.vSyncCount == 0
+                    && OnDemandRendering.renderFrameInterval == 1 && PlayerPrefs.GetInt("FrameRateTarget") == 75, "");
+                Application.targetFrameRate = 165;
+                QualitySettings.vSyncCount = 1;
+                OnDemandRendering.renderFrameInterval = 2;
                 host.Tick(.01f);
                 check("Late input: the next regular update cannot apply the order twice", commands == 1, "commands=" + commands);
+                check("TCP display: changing refresh rate and render interval mid-session takes effect",
+                    Application.targetFrameRate == 165 && QualitySettings.vSyncCount == 1
+                    && OnDemandRendering.renderFrameInterval == 2 && PlayerPrefs.GetInt("FrameRateTarget") == 75, "");
+                Application.targetFrameRate = -1;
+                QualitySettings.vSyncCount = 0;
+                OnDemandRendering.renderFrameInterval = 1;
                 client.Send(NetCmd.EncSquadMove(77, 3, 4, 10));
                 waiting = SpinWait.SpinUntil(() => socket.HasPendingMessages, 1000);
                 typeof(ModPackRunner).GetField("_runtimeClosed", instance).SetValue(runner, true);
@@ -319,6 +334,9 @@ internal static class NetworkLatencyRegressionTests
                 check("Early input: the runner dispatches before the first world tick exactly once",
                     beforeWorld == 2 && commands == 2 && thread == Thread.CurrentThread.ManagedThreadId,
                     "beforeWorld=" + beforeWorld + " commands=" + commands);
+                check("TCP display: early dispatch preserves an uncapped game and the stored preference",
+                    Application.targetFrameRate == -1 && QualitySettings.vSyncCount == 0
+                    && OnDemandRendering.renderFrameInterval == 1 && PlayerPrefs.GetInt("FrameRateTarget") == 75, "");
             }
         }
         finally { listener.Stop(); }
@@ -372,6 +390,7 @@ internal static class NetworkLatencyRegressionTests
             {
                 if (!SpinWait.SpinUntil(() => guest.Connected && host.Connected, 1500))
                     throw new Exception("TCP test pair did not connect");
+                var stalled = Stopwatch.StartNew();
                 guest.Tick(1.01f);
                 bool measured = SpinWait.SpinUntil(() => guest.RttMs >= 0, 500);
                 check("TCP latency: network threads finish a heartbeat during a game frame stall",
@@ -388,6 +407,33 @@ internal static class NetworkLatencyRegressionTests
                     return false;
                 }, 1000);
                 check("TCP latency: world commands still require main-thread dispatch", received, "received=" + received);
+                long start = Stopwatch.GetTimestamp(), arrival = 0;
+                host.Send(new NetMessage(NetMsg.Clock, new byte[16]));
+                bool clock = SpinWait.SpinUntil(() => {
+                    NetMessage message;
+                    while (guest.TryReceive(out message))
+                        if (message.Type == NetMsg.Clock) { arrival = message.ReceivedAt; return true; }
+                    return false;
+                }, 1000);
+                check("TCP clock: timing sample is stamped before the stalled main loop resumes",
+                    clock && arrival >= start && arrival <= Stopwatch.GetTimestamp(), "arrival=" + arrival);
+
+                // Neither game loop runs here. Only the guest has ever authorized probes.
+                bool next = SpinWait.SpinUntil(() => host.HasPendingMessages && guest.HasPendingMessages, 1850);
+                check("TCP heartbeat: the next round trip starts and finishes while both render loops stall",
+                    next && host.RttMs < 0 && guest.RttMs >= 0,
+                    "guest pending=" + guest.QueuedMessageCount + " host RTT=" + host.RttMs);
+                SpinWait.SpinUntil(() => stalled.ElapsedMilliseconds >= 3500 || host.QueuedMessageCount > 2, 3600);
+                int held = host.QueuedMessageCount;
+                check("TCP heartbeat: long stalls suspend periodic probes and unadopted links stay passive",
+                    held >= 1 && held <= 2 && host.RttMs < 0 && host.Connected && guest.Connected,
+                    "extra probes=" + held + " host RTT=" + host.RttMs);
+                for (int i = 0; i < 20; i++) guest.Tick(30f);
+                bool resumed = SpinWait.SpinUntil(() => host.QueuedMessageCount > held, 800);
+                bool burst = SpinWait.SpinUntil(() => host.QueuedMessageCount > held + 1, 150);
+                check("TCP heartbeat: resuming with large frame deltas emits one probe without catch-up",
+                    resumed && !burst && host.Connected && guest.Connected,
+                    "new probes=" + (host.QueuedMessageCount - held));
             }
         }
         finally { listener.Stop(); }
@@ -560,6 +606,43 @@ internal static class NetworkLatencyRegressionTests
 
     private static void Restore(Dictionary<FieldInfo, object> saved)
     { foreach (var field in saved) field.Key.SetValue(null, field.Value); }
+
+    private static void StalledGuestMotion(Action<string, bool, string> check)
+    {
+        var saved = SaveFields(typeof(NetUnits));
+        var index = (IDictionary)typeof(NetUnits).GetField("Index", Hidden).GetValue(null);
+        var actor = new FullAuditEntityLifecycleRegressionTests.Person { Id = "stall-resident" };
+        var link = new Link();
+        try
+        {
+            Set(typeof(NetUnits), "_bound", true);
+            Set(typeof(NetUnits), "_position", actor.GetType().GetProperty("Position"));
+            Set(typeof(NetUnits), "_transform", null);
+            index[actor.Id] = actor;
+            using (var session = new NetSession(NetRole.Client, ModPackInfo.Version) { Diagnostic = true })
+            {
+                session.JoinOn(link, 0);
+                typeof(NetSession).GetField("_phase", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(session, NetPhase.Active);
+                typeof(NetSession).GetProperty("WorldSynchronized").SetValue(session, true);
+                typeof(NetPatches).GetMethod("Wire", Hidden).Invoke(null, new object[] { session });
+                float beforeReceipt = -1;
+                session.OnCmdResult = m => beforeReceipt = actor.Position.x;
+                for (uint i = 1; i <= 8; i++)
+                {
+                    NetMessage msg = NetCmd.EncUnits(new List<UnitState> { new UnitState { Id = actor.Id, X = i } });
+                    msg.FastSequence = i;
+                    link.Incoming.Enqueue(msg);
+                    if (i == 4) link.Incoming.Enqueue(new NetMessage(NetMsg.CmdResult, null));
+                }
+                session.Tick(.6f);
+                check("Guest hitch: contiguous live positions collapse on each side of a receipt",
+                    session.Active && actor.PositionWrites == 2 && beforeReceipt == 4 && actor.Position.x == 8,
+                    "writes=" + actor.PositionWrites + " before=" + beforeReceipt + " final=" + actor.Position.x);
+            }
+        }
+        finally { index.Remove(actor.Id); Restore(saved); }
+    }
 
     private static void GroupDelivery(Action<string, bool, string> check)
     {

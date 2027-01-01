@@ -166,7 +166,7 @@
 
 ## 10. 性能与显示设置（Stage 17）
 
-四套预设默认 `Performance.Enabled=true`、`LegacyTuning=false`。没有 `LegacyTuning` 字段的旧配置也按关闭处理。默认不改帧率上限、垂直同步、抗锯齿、LOD、阴影、后处理、角色更新槽位、HUD 更新频率或寻路请求。玩家主动开启的联机低延迟模式是另一项功能。
+四套预设默认 `Performance.Enabled=true`、`LegacyTuning=false`。没有 `LegacyTuning` 字段的旧配置也按关闭处理。默认不改帧率上限、垂直同步、抗锯齿、LOD、阴影、后处理、角色更新槽位、HUD 更新频率或寻路请求。联机同步不接管帧率上限、垂直同步或渲染间隔。
 
 | 优化 | 处理范围 |
 |---|---|

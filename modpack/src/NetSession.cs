@@ -33,8 +33,8 @@ namespace IFZ.ModPack
         public const float WorldLoadTimeoutSec = 600f;
         private const int MaxMessagesPerTick = 32;
         private const int InputPrefixLimit = 8;
-        private enum EarlyWindow { Inactive, Ready, Used }
-        private EarlyWindow _earlyWindow;
+        private enum InputWindow { Inactive, Early, Regular, Late }
+        private InputWindow _inputWindow;
         private bool _pumping;
         private int _messagesLeft;
         private const int OutboundBytesPerTick = 192 * 1024, MaxDeferredBytes = 16 * 1024 * 1024;
@@ -208,11 +208,14 @@ namespace IFZ.ModPack
         public Action<int, bool, string> OnChatReceipt;
         public Action<NetMessage> OnSnapshot;          // full state after join/reconnect
         public Action<NetMessage> OnDelta;             // 10 Hz moving units
+        internal Action<NetMessage> OnClock;
         public Action<NetMessage> OnSlowState;         // 1 Hz resources / holds / pact
         public Action<NetMessage> OnBuildings;         // structure lifecycle for the peer's world
         public Action<NetMessage> OnStructureState;    // production and repair, host to guest only
         public Action<NetMessage> OnNativeTaskState;   // area work, vehicles and construction, host to guest only
         public Action<NetMessage> OnUnits;             // per-person positions for the peer's world
+        internal Action<byte> BeginMovement;
+        internal Action<byte, bool> EndMovement;
         public Action<NetMessage> OnCombat;            // changed wounds/deaths for the peer's world
         public Action<NetMessage> OnGameplayState;     // private colony gameplay state
         public Action<NetMessage> OnPersonState;
@@ -920,15 +923,16 @@ namespace IFZ.ModPack
             _pumping = true;
             try
             {
-                if (_earlyWindow != EarlyWindow.Used) _messagesLeft = MaxMessagesPerTick;
-                _earlyWindow = EarlyWindow.Inactive;
-                TickSession(link, unscaledDt);
-                if (link is NetLink && CanPumpInput(link)) _earlyWindow = EarlyWindow.Ready;
+                bool early = _inputWindow == InputWindow.Early;
+                if (!early) _messagesLeft = MaxMessagesPerTick;
+                _inputWindow = InputWindow.Inactive;
+                TickSession(link, unscaledDt, early);
+                if (link is INetOrderedInbox && CanPumpInput(link)) _inputWindow = InputWindow.Regular;
             }
             finally { _pumping = false; }
         }
 
-        private void TickSession(INetLink link, float unscaledDt)
+        private void TickSession(INetLink link, float unscaledDt, bool early)
         {
             _phaseClock += unscaledDt;
             // A spent slot means this frame's early drain already reset the idle
@@ -955,7 +959,7 @@ namespace IFZ.ModPack
 
             if (!ReferenceEquals(_link, link)) return;
             WebRtcDataChannelLink rtc = link as WebRtcDataChannelLink;
-            if (rtc != null) rtc.PumpIncoming();
+            if (rtc != null) rtc.PumpIncoming(0, beginFrame: !early);
             if (_role == NetRole.Client && link is INetReceiveProgress transport)
             {
                 int revision = transport.ReceiveRevision;
@@ -973,51 +977,82 @@ namespace IFZ.ModPack
                 && _linkFailure == null && link.Connected;
         }
 
-        // TCP has a worker-fed inbox. Open the coming Tick's budget once, before
-        // gameplay work, without driving another transport or advancing world time.
-        internal void PumpEarlyInput()
-        {
-            if (_pumping || _earlyWindow != EarlyWindow.Ready || !(_link is NetLink tcp) || !CanPumpInput(tcp)) return;
-            _pumping = true;
-            _earlyWindow = EarlyWindow.Used;
-            _messagesLeft = MaxMessagesPerTick;
-            try { DrainInbox(tcp, InputPrefixLimit, tcp); }
-            finally { _pumping = false; }
-        }
+        internal void PumpEarlyInput() { PumpInput(true); }
+        internal void PumpLateInput() { PumpInput(false); }
 
-        // Only consume an interactive prefix and spend what Update left this frame.
-        internal void PumpLateInput()
+        // A regular Tick arms one late poll and the next frame's early poll.
+        // Steam has a shared room queue polled by NetPatches before this loop;
+        // TCP uses its reader thread. Only WebRTC needs a per-link poll here.
+        private void PumpInput(bool early)
         {
             var link = _link;
-            if (_pumping || _earlyWindow == EarlyWindow.Used || _messagesLeft <= 0
+            if (_pumping || (_inputWindow != InputWindow.Regular && !(early && _inputWindow == InputWindow.Late))
                 || !(link is INetOrderedInbox inbox) || !CanPumpInput(link)) return;
             _pumping = true;
+            _inputWindow = early ? InputWindow.Early : InputWindow.Late;
+            if (early) _messagesLeft = MaxMessagesPerTick;
             try
             {
                 var rtc = link as WebRtcDataChannelLink;
-                if (rtc != null) rtc.PumpIncoming(InputPrefixLimit);
-                if (CanPumpInput(link)) DrainInbox(link, InputPrefixLimit, inbox);
-                _messagesLeft = 0;
-                if (rtc != null && ReferenceEquals(_link, link) && Active && _linkFailure == null)
-                    rtc.FlushLateInput(InputPrefixLimit);
+                if (_messagesLeft > 0)
+                {
+                    if (rtc != null) rtc.PumpIncoming(InputPrefixLimit, beginFrame: early);
+                    if (CanPumpInput(link)) DrainInbox(link, InputPrefixLimit, inbox);
+                }
+                // A full dispatch budget must not block unused send slots.
+                if (!CanPumpInput(link)) return;
+                if (!early && _role == NetRole.Host)
+                {
+                    if (rtc != null) rtc.FlushLateInput(InputPrefixLimit);
+                    else if (link is SteamLink steam) steam.FlushOutgoing(InputPrefixLimit);
+                }
+                else if (rtc != null) rtc.FlushPlayerInput(InputPrefixLimit);
             }
             finally { _pumping = false; }
         }
 
         private void DrainInbox(INetLink link, int limit, INetOrderedInbox interactive)
         {
+            byte movement = 0;
+            try { ReadMessages(link, limit, interactive, ref movement); }
+            finally
+            {
+                if (movement != 0)
+                    EndMovement(movement, ReferenceEquals(_link, link) && Active && WorldSynchronized);
+            }
+        }
+
+        private void ReadMessages(INetLink link, int limit, INetOrderedInbox interactive, ref byte movement)
+        {
             NetMessage msg;
             while (_messagesLeft > 0 && limit-- > 0)
             {
+                // A clock only replaces the guest's sample. Consume it in order so it
+                // cannot strand a receipt until Update. World mutations still wait.
                 if (interactive != null && (!interactive.TryPeek(out msg)
                     || msg.Type != NetMsg.Ping && msg.Type != NetMsg.Pong
-                    && msg.Type != (_role == NetRole.Host ? NetMsg.Command : NetMsg.CmdResult))) break;
+                    && (_role == NetRole.Host ? msg.Type != NetMsg.Command
+                        : msg.Type != NetMsg.CmdResult && msg.Type != NetMsg.Clock))) break;
                 if (!link.TryReceive(out msg)) break;
                 _messagesLeft--;
                 _receivedReply = true;
                 _sinceLastRecv = 0f;
                 try
                 {
+                    // Only consecutive fast frames of the same family may share a native
+                    // movement commit. Even an ack or a reliable correction is a barrier.
+                    byte next = msg.FastSequence != 0 && (msg.Type == NetMsg.Units || msg.Type == NetMsg.Groups)
+                        && _role == NetRole.Client && WorldSynchronized && BeginMovement != null
+                        ? msg.Type : (byte)0;
+                    if (movement != next)
+                    {
+                        byte previous = movement;
+                        movement = 0;
+                        if (previous != 0) EndMovement(previous, true);
+                        if (!ReferenceEquals(_link, link) || !Active) return;
+                        movement = next;
+                        if (movement != 0) BeginMovement(movement);
+                    }
                     switch (msg.Type)
                     {
                         case NetMsg.Hello:
@@ -1241,6 +1276,9 @@ namespace IFZ.ModPack
                         if (h != null) h(msg);
                         break;
                     }
+                case NetMsg.Clock:
+                    if (_worldReadySent) OnClock?.Invoke(msg);
+                    break;
                 case NetMsg.SlowState:
                     {
                         Action<NetMessage> h = OnSlowState;
@@ -1389,7 +1427,7 @@ namespace IFZ.ModPack
                 DisposeLink(link, flush);
             }
             _loadingCity = _cityOffered = false;
-            _earlyWindow = EarlyWindow.Inactive;
+            _inputWindow = InputWindow.Inactive;
             _messagesLeft = 0;
             _hostSaving = false;
             _worldReadySent = _baselineReceived = WorldSynchronized = false;

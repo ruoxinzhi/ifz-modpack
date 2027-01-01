@@ -575,9 +575,7 @@ namespace IFZ.ModPack
                 return;
             }
             if (Publish == null) return;
-            _clock += UnityEngine.Time.unscaledDeltaTime;
-            if (_clock < 0.25f) return;
-            _clock = 0f;
+            if (!NetCadence.Due(ref _clock, UnityEngine.Time.unscaledDeltaTime, .25f)) return;
             IReadOnlyList<object> structures = NetStructureOrders.PowerCandidates();
             IList streetlights = StreetlightList();
             int total = structures.Count + (streetlights == null ? 0 : streetlights.Count);

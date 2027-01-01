@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -787,6 +788,7 @@ namespace IFZ.ModPack
             public EventKind Kind;
             public byte[] Bytes;
             public int Count;
+            public long ReceivedAt;
             public string Text = "";
         }
 
@@ -807,6 +809,8 @@ namespace IFZ.ModPack
 
         public event Action<byte[], int> Message;
         public event Action<string> ClosedEvent;
+        // Valid only during the synchronous Message callback on the polling thread.
+        internal long MessageReceivedAt { get; private set; }
         internal bool Faulted { get; private set; }
 
         internal LibDataChannelDataChannel(int id)
@@ -924,7 +928,8 @@ namespace IFZ.ModPack
                     Text = "WebRTC receive queue limit exceeded" });
                 return;
             }
-            channel._events.Enqueue(new Event { Kind = EventKind.Message, Bytes = copy, Count = size });
+            channel._events.Enqueue(new Event { Kind = EventKind.Message, Bytes = copy, Count = size,
+                ReceivedAt = Stopwatch.GetTimestamp() });
         }
 
         private void Enqueue(Event value)
@@ -935,9 +940,11 @@ namespace IFZ.ModPack
 
         public void Tick()
         {
-            _eventsLeft = 256;
+            BeginFrame();
             DrainEvents(_eventsLeft);
         }
+
+        internal void BeginFrame() { _eventsLeft = 256; }
 
         internal void DrainEvents(int limit)
         {
@@ -953,7 +960,13 @@ namespace IFZ.ModPack
                     Interlocked.Decrement(ref _queueCount);
                     Interlocked.Add(ref _queueBytes, -value.Count);
                     Action<byte[], int> handler = Message;
-                    if (handler != null) handler(value.Bytes, value.Count);
+                    if (handler != null)
+                    {
+                        long previous = MessageReceivedAt;
+                        MessageReceivedAt = value.ReceivedAt;
+                        try { handler(value.Bytes, value.Count); }
+                        finally { MessageReceivedAt = previous; }
+                    }
                 }
                 else
                 {

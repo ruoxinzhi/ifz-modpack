@@ -712,6 +712,8 @@ namespace IFZ.ModPack
 
         public static void ApplyPending()
         {
+            if (PendingWaves.Count == 0 && PendingPhysicalRetirements.Count == 0
+                && PendingVirtualRetirements.Count == 0) return;
             // A retirement packet is sent once. Native callbacks may refuse or throw
             // transiently, so keep the owned body indexed until a later main-thread pass.
             foreach (string id in PendingWindow(PendingWaves, ref _pendingWaveCursor))

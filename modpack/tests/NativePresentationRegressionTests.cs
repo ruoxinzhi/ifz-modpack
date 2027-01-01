@@ -167,11 +167,10 @@ internal static class NativePresentationRegressionTests
             bool transient = PlayerPrefs.GetInt("FrameRateTarget") == 30;
             // The real SettingsPanel applies all three before GameSettings.Save, even
             // when the player's selection coincides with our temporary values.
-            PerformanceEngine.SettingsApplying(out int before);
             FpsHandler.SetTargetFrameRate(60, false);
             PerformanceEngine.FrameRateSaved(60, false, true);
             QualitySettings.antiAliasing = 0; QualitySettings.vSyncCount = 0;
-            PerformanceEngine.SettingsApplied(before, true);
+            PerformanceEngine.SettingsApplied(true);
             PlayerPrefs.SetInt("FrameRateTarget", 60);
             PerformanceEngine.Replay(p);
             PerformanceEngine.Restore();
@@ -253,11 +252,10 @@ internal static class NativePresentationRegressionTests
                     Application.targetFrameRate == selected && PlayerPrefs.GetInt("FrameRateTarget") == selected, "");
 
                 PerformanceEngine.Apply(p, true);
-                PerformanceEngine.SettingsApplying(out int before);
                 FpsHandler.SetTargetFrameRate(selected, false);
                 PerformanceEngine.FrameRateSaved(selected, false, true);
                 QualitySettings.vSyncCount = 2;
-                PerformanceEngine.SettingsApplied(before, true);
+                PerformanceEngine.SettingsApplied(true);
                 PlayerPrefs.SetInt("FrameRateTarget", selected);
                 PerformanceEngine.Replay(p);
                 PerformanceEngine.BeforeGenerate();

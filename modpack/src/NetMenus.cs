@@ -1131,7 +1131,7 @@ namespace IFZ.ModPack
             ClearManagementBindings();
             _chatHistoryLabel = _chatInput = _chatSendLabel = _sendChatButton = null;
             _chatPageLabel = _chatOlderButton = _chatNewerButton = null;
-            _identityLabel = _territoryLabel = _copyButton = _switchInviteButton = _roomCodeLabel = _pacingLabel = null;
+            _identityLabel = _territoryLabel = _copyButton = _switchInviteButton = _roomCodeLabel = null;
             _displayedInvite = "";
             _tradeStatusLabel = _warStatusLabel = _eventsLabel = _objectiveLabel = null;
             _tradeDetailsLabel = _tradePageLabel = _tradePreviousButton = _tradeNextButton = null;
@@ -1409,7 +1409,7 @@ namespace IFZ.ModPack
                     + "房主保存地图与联机进度", 14, 235, 108, 294, 42, "Left");
             }
             Button(panel, "联机自检", 159, 2, 142, 40, WithClosedPanel(ShowDiag));
-            Control(panel, "低延迟模式", 311, 2, 142, 40, 15, ToggleFramePacing, false, out _pacingLabel);
+            Text(panel, "沿用画面设置", 14, 311, 2, 142, 40, "Center");
             _eventsLabel = Text(panel, "", 14, 235, -42, 294, 42, "TopLeft");
             _warStatusLabel = Text(panel, "", 14, 235, -112, 294, 88, "TopLeft");
             _scorePreviousButton = SmallButton(panel, "战绩上一页", 150, -184, 124, 36, delegate
@@ -1424,36 +1424,11 @@ namespace IFZ.ModPack
             RefreshRoom();
         }
 
-        private static object _contributeButton, _pacingLabel;
-
-        private static void ToggleFramePacing()
-        {
-            if (NetFramePacing.Enabled)
-            {
-                NetFramePacing.Disable();
-                RefreshRoom();
-                return;
-            }
-            if (!NetPatches.CanUseFramePacing())
-            {
-                ShowRoomFeedback("请等双方进入同一座城市并完成同步。");
-                return;
-            }
-            Confirm("开启低延迟模式", "仅本局生效。需限帧 30 FPS 并关闭垂直同步。\n"
-                + "画面目标仍为 30 FPS，游戏目标每秒更新 120 次。CPU 负载会升高，性能不足时自动关闭。",
-                delegate
-                {
-                    if (!NetPatches.CanUseFramePacing()) { NetPatches.PushNotice("本局尚未同步，未开启低延迟模式。", 6f); return; }
-                    string reason;
-                    if (!NetFramePacing.TryEnable(out reason)) NetPatches.PushNotice(reason, 6f);
-                    RefreshRoom();
-                }, true);
-        }
+        private static object _contributeButton;
 
         private static void RefreshRoom()
         {
             if (_identityLabel == null) return;
-            if (_pacingLabel != null) SetText(_pacingLabel, NetFramePacing.Enabled ? "关闭低延迟" : "开启低延迟");
             string mine = MySeat == null ? null : MySeat();
             int count = NetPeerRegistry.ActiveCount;
             string name = mine == null ? "正在分配" : UiText.Clip(EscapeRichText(NetPeerRegistry.NameOf(mine)), 9);

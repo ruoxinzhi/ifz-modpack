@@ -106,6 +106,21 @@ internal static class FullAuditStructureRefreshScaleRegressionTests
             check("Structure refresh: ordinary host broadcast uses the indexed candidate path without suppressing any states",
                 Count(broadcasts) == 6 && city.Buildings.Visits == 0, "states=" + Count(broadcasts) + " city visits=" + city.Buildings.Visits);
 
+            broadcasts.Clear();
+            foreach (float frame in new[] { .087f, .094f, .095f, .099f, .086f, .052f })
+            {
+                repair.Health.Hp -= 1;
+                UnityEngine.Time.unscaledTime += frame;
+                NetStructureOrders.Tick(frame, broadcasts.Add);
+            }
+            check("Structure refresh: two HP changes reach the wire in 513 ms of uneven frames",
+                Count(broadcasts) == 2, "states=" + Count(broadcasts));
+            broadcasts.Clear();
+            repair.Health.Hp -= 1; NetStructureOrders.Tick(1.97f, broadcasts.Add);
+            repair.Health.Hp -= 1; NetStructureOrders.Tick(.03f, broadcasts.Add);
+            check("Structure refresh: a long hitch sends the current HP once without replaying missed scans",
+                Count(broadcasts) == 1, "states=" + Count(broadcasts));
+
             var added = new Body("50006"); city.Add(50006, added); NetCoop.BindStructure(added, "p2");
             NetStructureOrders.StructureCreated(added.Key);
             check("Structure refresh: newly claimed native building enters immediately after creation notification",

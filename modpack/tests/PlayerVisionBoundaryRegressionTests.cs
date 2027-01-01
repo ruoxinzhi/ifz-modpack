@@ -1006,8 +1006,11 @@ internal static class PlayerVisionBoundaryRegressionTests
                 Person.IdentityReads == 0 && Person.ViewReads == 0 && allocated < 2000000,
                 "groups=100 members=20000 ticks=120 Id reads=" + Person.IdentityReads + " View reads=" + Person.ViewReads
                     + " allocatedBytes=" + allocated + " elapsedMs=" + timer.Elapsed.TotalMilliseconds.ToString("F3"));
+            // One ordinary sight pass at 136 ms leaves enough of the next interval
+            // that a newly visible group should be sent by the 205 ms frame.
+            NetVision.Tick(.064f); NetVision.Tick(.072f);
             controller.Squads.Add(controller.Groups[0]);
-            controller.Groups[0].transform.position = new Vector3(10, 0, 0); NetVision.Tick(.1f);
+            controller.Groups[0].transform.position = new Vector3(10, 0, 0); NetVision.Tick(.069f);
             NetMessage revealed = fixture.Link.Sent.LastOrDefault(m => m.Type == NetMsg.SightState);
             var sight = revealed == null ? null : new NetReader(revealed.Payload);
             int revision = sight == null ? 0 : sight.I32(), count = sight == null ? 0 : sight.U16();

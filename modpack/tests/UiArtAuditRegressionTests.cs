@@ -363,15 +363,14 @@ internal static class UiArtAuditRegressionTests
             };
             Call(typeof(NetMenus), "RebuildPanel");
             var diag = ActiveRoomLabels().Single(label => label.text == "联机自检");
-            var pacing = ActiveRoomLabels().Single(label => label.text == "开启低延迟");
             var diagRect = (UiRect)diag.gameObject.transform.parent;
-            var pacingRect = (UiRect)pacing.gameObject.transform.parent;
-            int fpsBefore = Application.targetFrameRate;
-            ((Button)pacingRect.gameObject.GetComponent(typeof(Button))).onClick.Invoke();
-            check("Room UI: low latency is separate from diagnostics and cannot start before synchronization",
-                diagRect.anchoredPosition.x + diagRect.sizeDelta.x / 2 < pacingRect.anchoredPosition.x - pacingRect.sizeDelta.x / 2
-                && NetMenus.PanelOpen && !NetFramePacing.Enabled && Application.targetFrameRate == fpsBefore
-                && ActiveRoomLabels().Any(label => label.text.Contains("完成同步")), "waiting for a guest");
+            var displayInfo = ActiveRoomLabels().FirstOrDefault(label => label.text.Contains("画面设置"));
+            check("Room display: network processing is explained without a graphics control beside diagnostics",
+                displayInfo?.gameObject.transform is UiRect infoRect && !displayInfo.raycastTarget
+                && displayInfo.gameObject.transform.GetComponentInParent(typeof(Button)) == null
+                && diagRect.anchoredPosition.x + diagRect.sizeDelta.x / 2
+                    < infoRect.anchoredPosition.x - infoRect.sizeDelta.x / 2,
+                displayInfo?.text ?? "missing read-only display information");
             ((Button)diag.gameObject.transform.parent.gameObject.GetComponent(typeof(Button))).onClick.Invoke();
             check("Room UI: a native dialog failure keeps its originating page and reason visible",
                 NetMenus.PanelOpen && ActiveRoomLabels().Any(label => label.text == "自检暂时无法显示。"),

@@ -8,6 +8,8 @@ using IFZ.ModPack;
 internal static class FullAuditSteamReconnectRegressionTests
 {
     private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
+    private static readonly FieldInfo Window = typeof(SteamP2P).GetField("_window", Hidden);
+    private static readonly FieldInfo PacketsLeft = typeof(SteamP2P).GetField("_packetsLeft", Hidden);
     private sealed class Packet
     {
         public ulong Sender;
@@ -22,6 +24,8 @@ internal static class FullAuditSteamReconnectRegressionTests
         public readonly List<SteamLink> Pending = new List<SteamLink>();
         public readonly List<Packet> Sent = new List<Packet>();
         public int NativeCloses;
+        public object PollWindow;
+        public int Remaining;
     }
     private static Endpoint Current;
     private static Endpoint Host, Guest;
@@ -50,6 +54,10 @@ internal static class FullAuditSteamReconnectRegressionTests
     private static void At(Endpoint endpoint, Action action)
     {
         Current = endpoint; CopyIn("Links", endpoint.Links); CopyIn("Candidates", endpoint.Candidates);
+        // Separate processes do not share a frame budget, even when both enter
+        // the same Unity phase before either reaches the next one.
+        Window.SetValue(null, endpoint.PollWindow);
+        PacketsLeft.SetValue(null, endpoint.Remaining);
         var pending = (List<SteamLink>)typeof(SteamP2P).GetField("Pending", Hidden).GetValue(null);
         pending.Clear(); pending.AddRange(endpoint.Pending);
         try { action(); }
@@ -57,6 +65,8 @@ internal static class FullAuditSteamReconnectRegressionTests
         {
             CopyOut("Links", endpoint.Links); CopyOut("Candidates", endpoint.Candidates);
             endpoint.Pending.Clear(); endpoint.Pending.AddRange(pending);
+            endpoint.PollWindow = Window.GetValue(null);
+            endpoint.Remaining = (int)PacketsLeft.GetValue(null);
         }
     }
 
@@ -67,6 +77,7 @@ internal static class FullAuditSteamReconnectRegressionTests
         var bridge = new Dictionary<FieldInfo, object>();
         var savedLinks = new Dictionary<ulong, SteamLink>(); CopyOut("Links", savedLinks);
         var savedCandidates = new Dictionary<ulong, SteamLink>(); CopyOut("Candidates", savedCandidates);
+        object savedWindow = Window.GetValue(null), savedRemaining = PacketsLeft.GetValue(null);
         var pending = (List<SteamLink>)typeof(SteamP2P).GetField("Pending", Hidden).GetValue(null);
         var savedPending = new List<SteamLink>(pending);
         Host = new Endpoint { Id = 76561198000002001UL }; Guest = new Endpoint { Id = 76561198000002002UL };
@@ -186,6 +197,7 @@ internal static class FullAuditSteamReconnectRegressionTests
             check("Steam loading: the host stops building for a stalled guest, then resumes in order before the marker",
                 first.WorldSynchronized && original.WorldSynchronized && ordered && consumed == 3000 && peakOutstanding <= 512,
                 "received=" + consumed + " peak=" + peakOutstanding + " reason=" + first.Reason);
+            CheckInputWindows(check, original, first);
             Packet hello = Guest.Sent[0];
             Host.Incoming.Enqueue(hello); At(Host, hostTick);
             check("Steam reconnect: a duplicate Hello from the same connection does not retire an active owner",
@@ -289,12 +301,29 @@ internal static class FullAuditSteamReconnectRegressionTests
                     "mapped=" + (SteamP2P.LinkFor(unfinishedRemote) != null) + " pending=" + SteamP2P.PendingCount
                         + " nativeCloses=" + (Host.NativeCloses - beforeClose));
             });
+            At(Guest, () =>
+            {
+                using (var probe = new SteamLink(Host.Id, false))
+                {
+                    probe.RelinquishNativeSession();
+                    int initial = Guest.Sent.Count;
+                    probe.Tick(0f); // Steam probes immediately, then once per second.
+                    probe.Tick(.91f); probe.Tick(.21f); probe.Tick(.91f);
+                    int regular = Guest.Sent.Count - initial;
+                    probe.Tick(3.95f); probe.Tick(.08f);
+                    check("Steam: uneven frames retain both heartbeat deadlines; a long stall sends only one probe",
+                        regular == 3 && Guest.Sent.Count == initial + 4
+                        && Guest.Sent[initial + 3].Bytes[SteamLink.ChunkHeader] == NetMsg.Ping,
+                        "before stall=" + regular + " total=" + (Guest.Sent.Count - initial));
+                }
+            });
         }
         finally
         {
             At(Guest, () => { if (first != null) first.Dispose(); if (reconnect != null) reconnect.Dispose(); SteamP2P.Reset(); });
             At(Host, () => { foreach (NetSession session in hosts) session.Dispose(); SteamP2P.Reset(); });
             CopyIn("Links", savedLinks); CopyIn("Candidates", savedCandidates); pending.Clear(); pending.AddRange(savedPending);
+            Window.SetValue(null, savedWindow); PacketsLeft.SetValue(null, savedRemaining);
             foreach (var pair in bridge) pair.Key.SetValue(null, pair.Value);
             SteamP2P.AcceptIncoming = accept; Steamworks.SteamNetworking.SendPacket = sender;
             Steamworks.SteamAPI.Running = running; SteamBridge.Rebond(); NetPeerRegistry.RestoreHistory(peers, null);
@@ -308,6 +337,123 @@ internal static class FullAuditSteamReconnectRegressionTests
         check("Identity feedback: a rejected proof names identity verification instead of the address",
             invalid.Contains("身份") && invalid.Contains("验证"), invalid);
         LocalIdentityRecovery(check);
+    }
+
+    private static void CheckInputWindows(Action<string, bool, string> check, NetSession host, NetSession guest)
+    {
+        int orders = 0, receipts = 0, snapshots = 0;
+        long orderAt = 0, receiptAt = 0;
+        host.OnCommand = m =>
+        {
+            if (++orders != 1) return;
+            orderAt = m.ReceivedAt;
+            host.SendTo(NetCmd.EncResult(1, true, "ok"));
+        };
+        guest.OnCmdResult = m => { receipts++; receiptAt = m.ReceivedAt; };
+        guest.OnSnapshot = m => { if (m.Type == NetMsg.Snapshot) snapshots++; };
+        At(Host, () => { SteamP2P.Pump(); host.Tick(.01f); });
+        At(Guest, () =>
+        {
+            SteamP2P.Pump(); guest.Tick(.01f);
+            guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, 1));
+        });
+        long before = System.Diagnostics.Stopwatch.GetTimestamp();
+        At(Host, () =>
+        {
+            SteamP2P.PumpInput(true); host.PumpEarlyInput();
+            bool early = orders == 1;
+            SteamP2P.Pump(); host.Tick(.01f);
+            for (int i = 0; i < 20; i++) host.SendTo(new NetMessage(NetMsg.Snapshot, new byte[] { (byte)i }));
+            host.PumpLateInput(); host.PumpLateInput();
+            check("Steam early input: command dispatch and acknowledgement precede the regular tick",
+                early && orderAt >= before, "early=" + early + " orders=" + orders);
+        });
+        At(Guest, () =>
+        {
+            SteamP2P.PumpInput(true); guest.PumpEarlyInput();
+            bool early = receipts == 1 && snapshots == 0;
+            SteamP2P.Pump(); guest.Tick(.01f);
+            check("Steam late output: one bounded shipment of post-Update state follows the receipt in FIFO order",
+                early && receiptAt >= orderAt && snapshots == 8, "early=" + early + " snapshots=" + snapshots);
+        });
+        At(Host, () =>
+        {
+            SteamP2P.Pump(); host.Tick(.01f);
+            for (int i = 0; i < 10; i++) host.SendTo(new NetMessage(NetMsg.Snapshot, new byte[] { (byte)i }));
+            host.PumpLateInput();
+        });
+        At(Guest, () =>
+        {
+            SteamP2P.Pump(); guest.Tick(.01f);
+            check("Steam late output: regular sends and late sends share the original 16-chunk limit",
+                snapshots == 24, "snapshots=" + snapshots);
+            for (int i = 0; i < 265; i++) guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, (ushort)(i + 2)));
+        });
+        At(Host, () =>
+        {
+            int queued = Host.Incoming.Count;
+            SteamP2P.PumpInput(true); host.PumpEarlyInput();
+            SteamP2P.PumpInput(true); host.PumpEarlyInput();
+            bool bounded = orders == 9 && Host.Incoming.Count == queued - 8;
+            SteamP2P.Pump(); host.Tick(.47f);
+            SteamP2P.PumpInput(false); host.PumpLateInput();
+            bounded &= orders == 33 && Host.Incoming.Count == queued - 256;
+            for (int i = 0; i < 10; i++) { SteamP2P.Pump(); host.Tick(.01f); }
+            check("Steam three polls: a stalled game drains only 256 native packets and dispatches 32 orders before resuming",
+                bounded && orders == 266 && Host.Incoming.Count == 0, "bounded=" + bounded + " orders=" + orders);
+        });
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        At(Guest, () => { SteamP2P.Pump(); guest.Tick(1.01f); });
+        At(Host, () =>
+        {
+            // The next regular tick will answer the guest's Ping behind this clock.
+            host.SendTo(new NetMessage(NetMsg.Clock, new NetWriter().I32(3).F32(10f).I32(600).F32(1f).F32(100f).Build()));
+            host.PumpLateInput();
+            SteamP2P.Pump(); host.Tick(.01f);
+        });
+        At(Guest, () =>
+        {
+            SteamLink link = SteamP2P.LinkFor(Host.Id);
+            NetMessage clock = null, pong = null;
+            guest.OnClock = m => { clock = m; ((INetOrderedInbox)link).TryPeek(out pong); };
+            SteamP2P.PumpInput(false);
+            long stop = System.Diagnostics.Stopwatch.GetTimestamp();
+            guest.PumpLateInput();
+            bool dispatched = clock != null && pong != null && pong.HeartbeatHandled;
+            SteamP2P.Pump(); guest.Tick(.28f);
+            float last = ((INetLatency)link).RoundTrips.LastMs;
+            check("Steam receive time: the late poll keeps a clock and Pong ordered and timestamps both before dispatch",
+                dispatched && pong.Type == NetMsg.Pong
+                && start <= clock.ReceivedAt && clock.ReceivedAt <= pong.ReceivedAt && pong.ReceivedAt <= stop
+                && last >= 0 && last <= (stop - start) * 1000d / System.Diagnostics.Stopwatch.Frequency + .001,
+                "dispatched=" + dispatched + " rtt=" + last + " reason=" + guest.Reason);
+        });
+        ushort accepted = 0, replied = 0;
+        host.OnCommand = m =>
+        {
+            accepted = new NetReader(m.Payload).U16();
+            host.SendTo(NetCmd.EncResult(accepted, true, "ok"));
+        };
+        guest.OnCmdResult = m => replied = new NetReader(m.Payload).U16();
+        At(Guest, () =>
+        {
+            guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, 300));
+            SteamP2P.PumpInput(true); guest.PumpEarlyInput();
+        });
+        At(Host, () => { SteamP2P.PumpInput(true); host.PumpEarlyInput(); });
+        bool firstEarly = accepted == 300;
+        At(Host, () => { SteamP2P.Pump(); host.Tick(.07f); });
+        At(Guest, () =>
+        {
+            SteamP2P.Pump(); guest.Tick(.006f);
+            guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, 301));
+        });
+        bool firstAck = replied == 300;
+        At(Host, () => { SteamP2P.PumpInput(false); host.PumpLateInput(); });
+        At(Guest, () => { SteamP2P.PumpInput(false); guest.PumpLateInput(); });
+        check("Steam independent polls: both players can use consecutive early and late windows on different frame clocks",
+            firstEarly && firstAck && accepted == 301 && replied == 301,
+            "early=" + firstEarly + " ack=" + firstAck + " late=" + accepted + " reply=" + replied);
     }
 
     private static void LargeMapBaseline(Action<string, bool, string> check, NetSession host, NetSession guest)

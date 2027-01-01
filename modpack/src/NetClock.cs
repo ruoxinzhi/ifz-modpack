@@ -1,21 +1,32 @@
 using System;
 using System.Reflection;
+using System.Diagnostics;
+using System.Collections.Generic;
+using System.Reflection.Emit;
 using HarmonyLib;
 
 namespace IFZ.ModPack
 {
+    // Main-thread sampling can observe only one current world, even after a stall.
+    // Keep ordinary overshoot so uneven frames do not stretch every period. If a
+    // whole extra poll was missed, restart here instead of replaying old work.
+    internal static class NetCadence
+    {
+        internal static bool Due(ref float elapsed, float dt, float period)
+        {
+            // A newly urgent poll can already be due without another time step.
+            if (dt > 0f && !float.IsInfinity(dt)) elapsed += dt;
+            if (elapsed < period) return false;
+            elapsed = elapsed >= 2f * period ? 0f : elapsed - period;
+            return true;
+        }
+    }
+
     /// <summary>
-    /// One clock for both machines.
-    ///
-    /// The host already knows the true date, hour and speed; the guest must show the
-    /// same ones. The game exposes official setters for exactly this:
-    ///   TimeController.SetDay(int)   (TimeController.cs:235)
-    ///   TimeController.SetHour(int)  (TimeController.cs:328)
-    ///   TimeChangerController.SetSpeedMultiplier(float, bool)  (:34) - also pushes the
-    ///   speed into the global shader, so the day/night look stays consistent.
-    ///
-    /// A guest that is not simulating still has to *show* the right time, so the clock
-    /// is written from the host's values instead of being left to run on its own.
+    /// Follow elapsed simulation since synchronization, not the host's process epoch.
+    /// In CustomUpdate the guest corrects the native simulation step, then limits the
+    /// calendar step separately so a pause or date correction cannot run twice.
+    /// Legacy peers and unsupported native update methods use the coarse clock.
     /// </summary>
     public static class NetClock
     {
@@ -27,6 +38,9 @@ namespace IFZ.ModPack
         public static void InstallInput()
         {
             Harmony.UnpatchAll(HarmonyId);
+#if !IFZ_OFFLINE_HARNESS
+            InstallStep();
+#endif
             Type setter = ReflectionUtil.FindType("UI.Clock.TimeSpeedSetter");
             if (setter == null) return;
             foreach (string name in new[] { "TrySetTimeSpeed", "ChangeGameplayPauseState", "PauseGame" })
@@ -39,9 +53,61 @@ namespace IFZ.ModPack
             }
         }
 
+#if !IFZ_OFFLINE_HARNESS
+        private static bool _stepInstalled;
+
+        private static void InstallStep()
+        {
+            _stepInstalled = false;
+            try
+            {
+                var timer = ReflectionUtil.FindType("Controllers.Time.TimeController");
+                var tick = timer?.GetMethod("CustomUpdate", BindingFlags.Public | BindingFlags.Instance,
+                    null, Type.EmptyTypes, null);
+                if (tick == null || tick.ReturnType != typeof(void)) return;
+                var patch = typeof(NetClock).GetMethod(nameof(ClockSteps), BindingFlags.Static | BindingFlags.NonPublic);
+                Harmony.Patch(tick, null, null, new HarmonyMethod(patch));
+                if (!_stepInstalled) ModPackLog.Warn("Native clock step changed; using legacy room clock");
+            }
+            catch (Exception e)
+            {
+                _stepInstalled = false;
+                ModPackLog.Warn("Native clock step unavailable: " + e.Message);
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> ClockSteps(IEnumerable<CodeInstruction> instructions,
+            MethodBase __originalMethod)
+        {
+            var code = new List<CodeInstruction>(instructions);
+            var type = __originalMethod.DeclaringType;
+            MethodInfo getter = type.GetProperty("SpeedMultiplier")?.GetGetMethod();
+            MethodInfo setter = type.GetProperty("GameplayDeltaTime")?.GetSetMethod(true);
+            if (getter == null || setter == null || getter.ReturnType != typeof(float)
+                || !getter.IsStatic || !setter.IsStatic || setter.GetParameters()[0].ParameterType != typeof(float)) return code;
+            int at = code.FindIndex(step => step.Calls(setter));
+            if (at < 2 || !code[at - 2].Calls(getter) || code[at - 1].opcode != OpCodes.Mul
+                || code[at].labels.Count != 0 || code[at].blocks.Count != 0
+                || code.FindLastIndex(step => step.Calls(setter)) != at) return code;
+            MethodInfo day = type.GetProperty("CurrentDayGameplaySeconds")?.GetGetMethod();
+            MethodInfo delta = type.GetProperty("GameplayDeltaTime")?.GetGetMethod();
+            int add = code.FindIndex(step => step.Calls(day)) + 2;
+            if (day == null || delta == null || add <= at + 2 || add >= code.Count
+                || !code[add - 1].Calls(delta) || code[add].opcode != OpCodes.Add
+                || code[add].labels.Count != 0 || code[add].blocks.Count != 0) return code;
+            code.Insert(add, new CodeInstruction(OpCodes.Call,
+                typeof(NetClock).GetMethod(nameof(AdjustDayDelta))));
+            code.Insert(at, new CodeInstruction(OpCodes.Call,
+                typeof(NetClock).GetMethod(nameof(AdjustGuestDelta))));
+            _stepInstalled = true;
+            return code;
+        }
+#endif
+
         public static void RemoveInput()
         {
             Harmony.UnpatchAll(HarmonyId);
+            ResetRoom();
             GuestMode = null; SendRequest = null;
         }
 
@@ -110,9 +176,202 @@ namespace IFZ.ModPack
         public static int Corrections { get { return _corrections; } }
         public static string Unavailable { get { return _why; } }
 
+        // The source and destination clocks never share a stopwatch epoch. Only the
+        // local transport's arrival time and the local monotonic clock are compared.
+        private static Func<int> _readDay, _length;
+        private static Func<float> _seconds, _multiplier, _gameplay;
+        private static float _sampleGameplay;
+        private static double _guestEpoch, _hostEpoch;
+        private static Action<float> _setSeconds;
+        private static bool _precise, _fresh, _aligned;
+        private static float _sampleSeconds, _transit;
+        private static int _sampleLength;
+        private static long _arrival, _nextSample;
+        private static float _lastSpeed;
+        private static int _lastDay;
+
+        internal static void ResetRoom()
+        {
+            _following = _trackingRunningDay = _precise = _fresh = _aligned = false;
+            _arrival = _nextSample = 0;
+        }
+
+        internal static void BindPrecision(Type type)
+        {
+            _readDay = _length = null;
+            _gameplay = _seconds = _multiplier = null;
+            _setSeconds = null;
+            if (type == null) return;
+            try
+            {
+                _readDay = Getter<int>(type, "Day");
+                _multiplier = Getter<float>(type, "SpeedMultiplier");
+                _length = Getter<int>(type, "DayLengthInSeconds");
+                _gameplay = Getter<float>(type, "GameplayTime");
+                _seconds = Getter<float>(type, "CurrentDayGameplaySeconds");
+                var set = type.GetMethod("SetCurrentDayGts", BindingFlags.Static | BindingFlags.NonPublic
+                    | BindingFlags.Public, null, new[] { typeof(float) }, null);
+                if (set != null) _setSeconds = (Action<float>)set.CreateDelegate(typeof(Action<float>));
+            }
+            catch (Exception e) { _why = "precision clock unavailable: " + e.Message; }
+        }
+
+        private static Func<T> Getter<T>(Type type, string name)
+        {
+            var get = type.GetProperty(name, BindingFlags.Static | BindingFlags.Public).GetGetMethod();
+            return (Func<T>)get.CreateDelegate(typeof(Func<T>));
+        }
+
+        private static bool Valid(int day, float seconds, int length, float speed, float elapsed)
+        {
+            return day > 0 && day < int.MaxValue && length >= 24 && length <= 86400
+                && seconds >= 0 && seconds <= length && speed >= 0 && speed <= 100
+                && elapsed >= 0 && elapsed < float.PositiveInfinity;
+        }
+
+        internal static NetMessage PollHost(long now)
+        {
+            if (!_bound || _seconds == null) return null;
+            int day = _readDay();
+            float speed = _multiplier();
+            bool changed = speed != _lastSpeed || day != _lastDay;
+            if (!changed && now < _nextSample) return null;
+            long period = Stopwatch.Frequency / (speed > 0 ? 5 : 1);
+            // Keep sub-frame remainder, discard missed samples. A pause or a new
+            // day starts its own schedule, including while the host is saving.
+            _nextSample = changed || now - _nextSample >= period ? now + period : _nextSample + period;
+            _lastDay = day;
+            _lastSpeed = speed;
+            return Capture();
+        }
+
+        internal static NetMessage Capture()
+        {
+            if (!_bound || _seconds == null) return null;
+            int day = _readDay(), length = _length();
+            float seconds = _seconds(), speed = _multiplier();
+            float elapsed = _gameplay();
+            if (!Valid(day, seconds, length, speed, elapsed)) return null;
+            return new NetMessage(NetMsg.Clock, new NetWriter().I32(day).F32(seconds).I32(length).F32(speed).F32(elapsed).Build());
+        }
+
+        internal static void Receive(NetMessage msg, float rttMs)
+        {
+            if (msg.Payload == null || msg.Payload.Length != 20) throw new InvalidOperationException("invalid clock size");
+            var reader = new NetReader(msg.Payload);
+            int day = reader.I32(); float seconds = reader.F32();
+            int length = reader.I32(); float speed = reader.F32();
+            float gameplay = reader.F32();
+            if (!Valid(day, seconds, length, speed, gameplay)) throw new InvalidOperationException("invalid clock sample");
+#if !IFZ_OFFLINE_HARNESS
+            if (!_stepInstalled) return;
+#endif
+            if (!_bound || _setSeconds == null || _length() <= 0) return;
+            // Reliable, ordered snapshots: a regression is a world reload, not jitter.
+            // A normal midnight keeps GameplayTime increasing. Equal samples during
+            // pause must preserve any simulation the guest still needs to catch up.
+            if (_precise && (gameplay < _sampleGameplay || day < HostDay)) _aligned = false;
+            long now = Stopwatch.GetTimestamp();
+            _arrival = msg.ReceivedAt > 0 && msg.ReceivedAt <= now ? msg.ReceivedAt : now;
+            _transit = rttMs > 0 ? Math.Min(.15f, rttMs * .0005f) : 0;
+            _sampleGameplay = gameplay;
+            _sampleSeconds = seconds;
+            _sampleLength = length;
+            HostDay = day;
+            HostHour = (int)(seconds * (86400 / length) / 3600f);
+            HostSpeed = speed;
+            _following = _precise = _fresh = true;
+        }
+
+        private static float Project(long now)
+        {
+            float age = (float)((now - _arrival) / (double)Stopwatch.Frequency);
+            // Never predict tomorrow, even when the guest is behind on simulation.
+            // Already observed work remains payable after a calendar correction.
+            return Math.Min(_sampleLength - _sampleSeconds,
+                HostSpeed * Math.Min(.35f, Math.Max(0, age) + _transit));
+        }
+
+        private static float Target(long now)
+        {
+            float seconds = _sampleSeconds + Project(now);
+            int length = _length();
+            // Native rolls over on a strict greater-than. Scale after normalizing
+            // so the end of every host day maps to the exact local day length.
+            if (seconds >= _sampleLength) return length;
+            return length == _sampleLength ? seconds : (float)((double)seconds * length / _sampleLength);
+        }
+
+        // Correct the single delta that drives both GameplayTime and the day clock.
+        // Never rewrite the process-relative GameplayTime or change the speed seen
+        // by native worker threads. The host alone opens the next day.
+        public static float AdjustGuestDelta(float raw)
+        {
+            if (!_precise || !_aligned || !NetPatches.GuestCommandsReady) return raw;
+            try { return Step(raw, Stopwatch.GetTimestamp()); }
+            catch (Exception e)
+            {
+                ResetRoom();
+                _setSeconds = null;
+                ModPackLog.Warn("Guest simulation clock unavailable: " + e.Message);
+                return raw;
+            }
+        }
+
+        // The calendar may already have caught up on pause or rollover. Do not
+        // consume the same debt twice, or emit a day change before the host.
+        public static float AdjustDayDelta(float raw)
+        {
+            if (!_precise || !_aligned || !NetPatches.GuestCommandsReady || raw <= 0) return raw;
+            return DayStep(raw, Stopwatch.GetTimestamp());
+        }
+
+        internal static float DayStep(float raw, long now)
+        {
+            float remaining = Target(now) - _seconds();
+            return Math.Max(0f, Math.Min(remaining, raw * (_length() / (float)_sampleLength)));
+        }
+
+        internal static float Step(float raw, long now)
+        {
+            if (!_precise || !_aligned || !(raw > 0f)) return raw;
+            if (HostSpeed <= 0f || LocalDay() != HostDay) return 0f;
+            float remaining = (float)((_sampleGameplay - _hostEpoch) - (_gameplay() - _guestEpoch)) + Project(now);
+            if (remaining <= 0f) return 0f;
+            // A proportional correction in real seconds, not a fraction per frame.
+            // Stay within native's 100 ms step even when a long frame clips time.
+            float dt = raw / HostSpeed;
+            float step = raw + (remaining - raw) * Math.Min(1f, dt * 5f);
+            return Math.Min(remaining, Math.Min(step, Math.Min(raw * 1.5f, HostSpeed * .1f)));
+        }
+
+        private static void ApplyPrecision()
+        {
+            if (!_fresh) return;
+            _fresh = false;
+            int day = LocalDay();
+            long now = Stopwatch.GetTimestamp();
+            if (!_aligned)
+            {
+                _hostEpoch = (double)_sampleGameplay + Project(now);
+                _guestEpoch = _gameplay();
+            }
+            float target = Target(now);
+            float error = target - _seconds();
+            if (!_aligned || day != HostDay || HostSpeed == 0 || error > Math.Max(.45f, HostSpeed * .45f))
+            {
+                // SetDay reads the new time to initialize sunrise/sunset flags. Never
+                // issue SetHour's manual event or repeat a day transition on a refresh.
+                if (error != 0) _setSeconds(target);
+                if (day != HostDay) _setDay.Invoke(_timeInstance, new object[] { HostDay });
+                if (day != HostDay || error != 0) _corrections++;
+            }
+            _aligned = true;
+        }
+
         public static bool Bind()
         {
-            _trackingRunningDay = false;
+            Unbind();
             _why = "";
             try
             {
@@ -145,7 +404,8 @@ namespace IFZ.ModPack
                 _bound = _setDay != null && _setHour != null && _day != null
                          && _hourInt != null && _timeInstance != null;
                 _bound = _bound && _speed != null && _setSpeed != null && _changerInstance != null;
-                if (!_bound) _why = "clock setters unavailable";
+                if (_bound) BindPrecision(_timeType);
+                else _why = "clock setters unavailable";
                 return _bound;
             }
             catch (Exception e)
@@ -158,8 +418,9 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
-            _following = false;
-            _trackingRunningDay = false;
+            ResetRoom();
+            BindPrecision(null);
+            _setSpeed = null;
             _timeInstance = _changerInstance = null;
             _corrections = 0;
             _why = "unbound";
@@ -168,6 +429,7 @@ namespace IFZ.ModPack
         /// <summary>The host's reading for this second, straight off the wire.</summary>
         public static void Follow(int day, int hour, float speed)
         {
+            if (_precise) return;
             if (day != HostDay || hour < HostHour || speed <= 0f) _trackingRunningDay = false;
             HostDay = day;
             HostHour = hour;
@@ -186,6 +448,7 @@ namespace IFZ.ModPack
             try
             {
                 ApplySpeed(HostSpeed);
+                if (_precise) { ApplyPrecision(); return; }
                 int localDay = Read(_day);
                 // SetHour changes Hour immediately, but HourInt lags until CustomUpdate.
                 // Baseline completion and the regular guest tick can both Apply before then.
@@ -215,8 +478,7 @@ namespace IFZ.ModPack
             if (_setSpeed == null || _changerInstance == null) return;
             try
             {
-                object current = _speed == null ? null : _speed.GetValue(null, null);
-                if (current != null && Convert.ToSingle(current) == speed) return;
+                if (LocalSpeed() == speed) return;
                 ParameterInfo[] ps = _setSpeed.GetParameters();
                 object[] args = ps.Length >= 2
                     ? new object[] { speed, false }        // no UI sound on a remote change
@@ -227,7 +489,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Local readings, used by the host when it fills the heartbeat.</summary>
-        public static int LocalDay() { return _bound ? Read(_day) : 0; }
+        public static int LocalDay() { return !_bound ? 0 : _readDay != null ? _readDay() : Read(_day); }
 
         public static int LocalHour() { return _bound ? Read(_hourInt) : 0; }
 
@@ -236,6 +498,7 @@ namespace IFZ.ModPack
             if (!_bound || _speed == null) return 1f;
             try
             {
+                if (_multiplier != null) return _multiplier();
                 object v = _speed.GetValue(null, null);
                 return v is float ? (float)v : 1f;
             }

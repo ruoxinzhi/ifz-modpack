@@ -335,7 +335,7 @@ namespace IFZ.ModPack
             }
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("联机自检　" + (hosting ? "房主" : "客机"));
-            sb.AppendLine("低延迟模式：" + NetFramePacing.Status);
+            sb.AppendLine("联机自动同步，沿用本机画面设置。");
             if (hosting)
             {
                 foreach (var guest in NetRoom.Snapshot)

@@ -363,7 +363,10 @@ namespace IFZ.ModPack
         private static readonly Dictionary<ulong, SteamLink> Candidates = new Dictionary<ulong, SteamLink>();
         private static readonly List<SteamLink> Pending = new List<SteamLink>();
         private static byte[] _buffer;
-        private static int _packetsThisTick;
+        private const int MaxPacketsPerTick = 256, InputPackets = 8;
+        private enum PollWindow { Inactive, Early, Regular, Late }
+        private static PollWindow _window;
+        private static int _packetsLeft;
         public static Func<bool> AcceptIncoming;
 
         public static bool Available { get { return SteamBridge.Available; } }
@@ -470,6 +473,8 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            _window = PollWindow.Inactive;
+            _packetsLeft = 0;
             var closing = new List<SteamLink>(Links.Values);
             closing.AddRange(Candidates.Values);
             Links.Clear();
@@ -484,24 +489,51 @@ namespace IFZ.ModPack
             }
         }
 
+        // One main-thread poll per window for the entire room, never per player.
+        // Additional polls do not probe Steam when no links are live.
+        internal static int PumpInput(bool early)
+        {
+            if (Links.Count == 0) return 0;
+            if (early)
+            {
+                if (_window == PollWindow.Early) return 0;
+                _window = PollWindow.Early;
+                _packetsLeft = MaxPacketsPerTick;
+            }
+            else
+            {
+                if (_window != PollWindow.Regular) return 0;
+                _window = PollWindow.Late;
+            }
+            return ReadPackets(InputPackets);
+        }
+
         /// <summary>Main thread: drain Steam's packet queue into the right link.</summary>
         public static int Pump()
         {
-            if (!SteamBridge.Available) return 0;
+            if (_window != PollWindow.Early) _packetsLeft = MaxPacketsPerTick;
+            _window = PollWindow.Regular;
+            return ReadPackets(_packetsLeft);
+        }
+
+        private static int ReadPackets(int limit)
+        {
+            if (_packetsLeft <= 0 || !SteamBridge.Available) return 0;
             if (_buffer == null) _buffer = new byte[SteamBridge.ChunkBytes + 64];
-            _packetsThisTick = 0;
+            int read = 0;
             // Steam has one destructive read queue for all peers. Leave the next
             // packet there until each live inbox can accept a full-sized chunk.
             foreach (var peer in Links.Values) if (peer.NeedsDrain) return 0;
             foreach (var peer in Candidates.Values) if (peer.NeedsDrain) return 0;
             // A frame split into many chunks arrives as many packets; the cap keeps one
             // busy tick from freezing the game when a snapshot lands.
-            while (_packetsThisTick < 256)
+            while (_packetsLeft > 0 && read < limit)
             {
                 int size;
                 ulong remote;
                 if (!SteamBridge.Read(_buffer, out size, out remote)) break;
-                _packetsThisTick++;
+                _packetsLeft--;
+                read++;
                 SteamLink link;
                 if (!Links.TryGetValue(remote, out link) && !Candidates.TryGetValue(remote, out link))
                 {
@@ -538,7 +570,7 @@ namespace IFZ.ModPack
                 link.Consume(_buffer, size);
                 if (link.NeedsDrain) break;
             }
-            return _packetsThisTick;
+            return read;
         }
     }
 
@@ -546,7 +578,7 @@ namespace IFZ.ModPack
     /// One Steam connection instance. Chunk header: uint frameId, ushort index, ushort
     /// count, ulong connection epoch, then [byte type][payload] split across chunks.
     /// </summary>
-    public sealed class SteamLink : INetLink, INetBackpressureLink, INetReceiveProgress, INetTransportInfo, INetLatency
+    public sealed class SteamLink : INetLink, INetBackpressureLink, INetReceiveProgress, INetTransportInfo, INetOrderedInbox, INetLatency
     {
         internal const int ChunkHeader = 16;
         private const int MaxFrame = 8 * 1024 * 1024;
@@ -556,6 +588,8 @@ namespace IFZ.ModPack
         private const int MaxAssemblies = 64;
         private const float ReassemblyTimeout = 15f;
         private const int MaxQueuedSendBytes = 4 * 1024 * 1024, MaxQueuedSendFrames = 256;
+        private const int MaxChunksPerTick = 16, MaxBulkChunksPerTick = 2;
+        private int _sendChunksLeft, _bulkChunksLeft;
         private sealed class Outgoing
         { public NetMessage Message; public uint Id; public int Index, Chunks, Bytes; }
         private readonly Queue<Outgoing> _outgoing = new Queue<Outgoing>();
@@ -587,7 +621,7 @@ namespace IFZ.ModPack
         private bool _ownsNativeSession = true;
         private uint _nextFrame = 1;
 
-        private float _pingCountdown;
+        private float _pingElapsed = 1f; // Probe immediately on the first active tick.
         private ushort _pingId;
         private readonly NetLatencySamples _roundTrips = new NetLatencySamples();
         NetLatencySamples INetLatency.RoundTrips { get { return _roundTrips; } }
@@ -667,13 +701,12 @@ namespace IFZ.ModPack
                 Chunks = (bytes + SteamBridge.ChunkBytes - 1) / SteamBridge.ChunkBytes });
             _queuedSendBytes += bytes; return true;
         }
-        private void FlushOutgoing()
+        internal void FlushOutgoing(int limit)
         {
-            int sent = 0, bulkSent = 0;
-            while (sent < 16 && _outgoing.Count > 0 && !_closed)
+            while (_sendChunksLeft > 0 && limit-- > 0 && _outgoing.Count > 0 && !_closed)
             {
                 Outgoing frame = _outgoing.Peek();
-                if (frame.Chunks > 1 && bulkSent >= 2) break;
+                if (frame.Chunks > 1 && _bulkChunksLeft <= 0) break;
                 int offset = frame.Index * SteamBridge.ChunkBytes;
                 int take = Math.Min(SteamBridge.ChunkBytes, frame.Bytes - offset);
                 int packetLength = ChunkHeader + take;
@@ -687,8 +720,8 @@ namespace IFZ.ModPack
                 else Buffer.BlockCopy(frame.Message.Payload, offset - 1, packet, ChunkHeader, take);
                 if (!SteamBridge.Send(_remote, packet, packetLength))
                 { MarkClosed("steam reliable send rejected (queued chunk)", true); return; }
-                if (frame.Chunks > 1) bulkSent++;
-                sent++;
+                if (frame.Chunks > 1) _bulkChunksLeft--;
+                _sendChunksLeft--;
                 if (++frame.Index == frame.Chunks) { _outgoing.Dequeue(); _queuedSendBytes -= frame.Bytes; }
             }
         }
@@ -832,7 +865,10 @@ namespace IFZ.ModPack
                 _bufferedBytes -= asm.Total;
                 return;
             }
-            _inbox.Enqueue(new NetMessage(type, body));
+            var message = new NetMessage(type, body);
+            if (type == NetMsg.Command || type == NetMsg.CmdResult || type == NetMsg.Clock || type == NetMsg.Pong)
+                message.ReceivedAt = Stopwatch.GetTimestamp();
+            _inbox.Enqueue(message);
             _queuedMessages++;
             _queuedMessageBytes += asm.Total;
         }
@@ -844,6 +880,8 @@ namespace IFZ.ModPack
             if (!transferToInbox) _bufferedBytes -= assembly.Total;
         }
 
+        bool INetOrderedInbox.TryPeek(out NetMessage msg) { return _inbox.TryPeek(out msg); }
+
         public bool TryReceive(out NetMessage msg)
         {
             if (!_inbox.TryDequeue(out msg)) return false;
@@ -851,19 +889,20 @@ namespace IFZ.ModPack
             int bytes = (msg.Payload == null ? 0 : msg.Payload.Length) + 1;
             _queuedMessageBytes -= bytes;
             _bufferedBytes -= bytes;
+            if (msg.Type == NetMsg.Pong) _roundTrips.ReceivePong(_pings, msg);
             return true;
         }
 
         public void Tick(float unscaledDt)
         {
             if (_closed) return;
-            FlushOutgoing();
+            _sendChunksLeft = MaxChunksPerTick;
+            _bulkChunksLeft = MaxBulkChunksPerTick;
+            FlushOutgoing(MaxChunksPerTick);
             if (_closed) return;
             // NetSession checks silence after draining packets and knows the city-load deadline.
-            _pingCountdown -= unscaledDt;
-            if (_pingCountdown <= 0f)
+            if (NetCadence.Due(ref _pingElapsed, unscaledDt, 1f))
             {
-                _pingCountdown = 1f;
                 ushort id = ++_pingId;
                 _pings[id] = Stopwatch.GetTimestamp();
                 Send(NetMessage.Ping(id));
@@ -893,9 +932,7 @@ namespace IFZ.ModPack
 
         public void OnPong(ushort id)
         {
-            long sent;
-            if (!_pings.TryRemove(id, out sent)) return;
-            _roundTrips.Record((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
+            _roundTrips.RecordPong(_pings, id, Stopwatch.GetTimestamp());
         }
 
         public void MarkClosed(string reason)

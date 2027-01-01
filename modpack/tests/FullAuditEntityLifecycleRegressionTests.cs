@@ -12,7 +12,13 @@ internal static class FullAuditEntityLifecycleRegressionTests
     {
         public Group NativeGroup;
         public int Deaths;
-        public Vector3 Position { get; set; }
+        private Vector3 _position;
+        public int PositionWrites;
+        public Vector3 Position
+        {
+            get { return _position; }
+            set { _position = value; PositionWrites++; }
+        }
         public void Kill(Gameplay.Units.SubtractionHpReason reason)
         { Deaths++; Health.Kill(reason); if (NativeGroup != null) NativeGroup.Remove(this); }
         public void AssignGroup(Group group, bool silent, int indexToAssign = -1)
@@ -28,7 +34,6 @@ internal static class FullAuditEntityLifecycleRegressionTests
         public int EmptyEvents;
         public bool FailRetirementOnce;
         public IReadOnlyList<Person> Characters { get { return People; } }
-        public void MoveTo(Vector3 position) { }
         public void KillAllCharacters(Gameplay.Units.SubtractionHpReason reason)
         {
             if (FailRetirementOnce) { FailRetirementOnce = false; throw new InvalidOperationException("native retirement failed"); }
@@ -70,6 +75,121 @@ internal static class FullAuditEntityLifecycleRegressionTests
         public ThrowingSwarm Create(string id)
         { var swarm = new ThrowingSwarm { Id = id }; Created.Add(swarm); return swarm; }
     }
+    private static void GroupBatch(Action run, bool apply = true)
+    {
+        NetGroups.BeginMovementBatch();
+        try { run(); }
+        finally { NetGroups.EndMovementBatch(apply); }
+    }
+
+    private static void UnitBatch(Action run, bool apply = true)
+    {
+        NetUnits.BeginMovementBatch();
+        try { run(); }
+        finally { NetUnits.EndMovementBatch(apply); }
+    }
+
+    private static void CheckMovementBursts(Action<string, bool, string> check)
+    {
+        var local = new Group { Id = "audit-motion", Type = "inf_human" };
+        local.Add("audit-motion-person");
+        NetGroups.Register(local.Id, local);
+        Action<uint, float> group = (seq, x) => NetHorde.ApplyPhysicalGroupsWithOrder(
+            NetCmd.EncGroups(new List<GroupState> { new GroupState
+            { Id = local.Id, Draft = local.Type, Members = 1, X = x } }).Payload, seq, 1UL, 0U);
+        GroupBatch(() => {
+            for (uint i = 1; i <= 12U; i++) group(i, 5f * i);
+            group(8U, 90f);
+        });
+        check("Movement burst: one native path to the newest group sample after a client stall",
+            local.MoveCount == 1 && local.LastMoveTarget.x == 60f,
+            "paths=" + local.MoveCount + " target=" + local.LastMoveTarget.x);
+        GroupBatch(() => group(13U, 80f), false);
+        Time.unscaledTime += 1f; NetGroups.ApplyPending();
+        check("Movement burst: cancelled paths never reappear on the settle timer",
+            local.LastMoveTarget.x == 60f, "target=" + local.LastMoveTarget.x);
+        int before = local.MoveCount;
+        GroupBatch(() => {
+            group(14U, 85f);
+            NetGroups.Apply(new List<GroupState> { new GroupState { Id = local.Id, Members = 0, FastWatermark = 13U } });
+        });
+        check("Movement burst: a reliable retirement cancels a staged fast path",
+            local.MoveCount == before && local.People.Count == 0 && NetGroups.ByHostId(local.Id) == null,
+            "paths=" + local.MoveCount + " people=" + local.People.Count);
+
+        const int handle = 41123;
+        var squad = new Group { Id = "audit-motion-squad", Type = "inf_human" };
+        Person member = squad.Add("audit-motion-squad-member");
+        var index = (IDictionary)typeof(NetUnits).GetField("Index", Hidden).GetValue(null);
+        index[member.Id] = member;
+        NetGroups.Register(squad.Id, squad);
+        Action<uint, float> own = (seq, x) => NetGroups.Apply(new List<GroupState> { new GroupState
+            { Id = squad.Id, Handle = handle, Owner = "p1", FastSequence = seq, Members = 1,
+                CharacterIds = new[] { member.Id }, X = x } });
+        try
+        {
+            GroupBatch(() => { own(1U, 55f); NetCoop.NoteSquadOwner(handle, "p2"); });
+            check("Movement burst: a staged path cannot outlive its owner's handle", squad.MoveCount == 0,
+                "paths=" + squad.MoveCount);
+            own(2U, 60f);
+            GroupBatch(() => { own(3U, 72f); own(4U, 62f); });
+            Time.unscaledTime += .18f; NetGroups.ApplyPending();
+            bool held = squad.MoveCount == 1 && squad.LastMoveTarget.x == 60f;
+            Time.unscaledTime += .15f; NetGroups.ApplyPending();
+            check("Movement burst: skip an obsolete detour and settle the small final offset on time",
+                held && squad.MoveCount == 2 && squad.LastMoveTarget.x == 62f,
+                "held=" + held + " paths=" + squad.MoveCount + " x=" + squad.LastMoveTarget.x);
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 256; i++) NetGroups.IndexHandle(handle, squad.Id, squad);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+            check("Movement burst: reindexing an unchanged handle does not allocate a temporary list",
+                allocated == 0, "bytes=" + allocated);
+            NetGroups.RememberTarget(handle, 120f, 0f);
+            NetGroups.ApplyPending();
+            check("Movement burst: changing a local target wakes a previously settled group",
+                squad.MoveCount == 3 && squad.LastMoveTarget.x == 62f,
+                "paths=" + squad.MoveCount + " x=" + squad.LastMoveTarget.x);
+        }
+        finally { NetCoop.ForgetSquad(handle); index.Remove(member.Id); }
+
+        var resident = new Person { Id = "audit-motion-resident", Position = new Vector3(1f, 7f, 0f) };
+        index[resident.Id] = resident;
+        resident.PositionWrites = 0;
+        Action<uint, float> unit = (seq, x) => NetUnits.Apply(new List<UnitState>
+            { new UnitState { Id = resident.Id, FastSequence = seq, X = x, Z = -x } });
+        UnitBatch(() => {
+            for (uint i = 1; i <= 12U; i++) unit(i, i);
+            unit(3U, 37f);
+        });
+        check("Movement burst: write the latest resident sample once and preserve the native elevation",
+            resident.PositionWrites == 1 && resident.Position.x == 12f && resident.Position.y == 7f && resident.Position.z == -12f,
+            "writes=" + resident.PositionWrites + " x=" + resident.Position.x);
+        UnitBatch(() => unit(13U, 88f), false);
+        NetUnits.ApplyPending();
+        check("Movement burst: an aborted receive cannot replay a resident position",
+            resident.Position.x == 12f, "x=" + resident.Position.x);
+        UnitBatch(() => {
+            unit(14U, 90f);
+            NetUnits.Apply(new List<UnitState> { new UnitState { Id = resident.Id, FastWatermark = 14U, X = 23f } });
+        });
+        check("Movement burst: a reliable correction wins even at the same watermark",
+            resident.Position.x == 23f, "x=" + resident.Position.x);
+        UnitBatch(() => {
+            unit(15U, 94f);
+            index[resident.Id] = new Person { Id = resident.Id };
+        });
+        check("Movement burst: a replaced resident and its predecessor both reject the old job",
+            resident.Position.x == 23f && ((Person)index[resident.Id]).PositionWrites == 0,
+            "x=" + resident.Position.x);
+        index.Remove(resident.Id);
+        NetGroups.Reset(); NetHorde.Reset(); Time.unscaledTime = 100f;
+        NetHorde.ApplyPending();
+        long bytes = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 256; i++) NetHorde.ApplyPending();
+        bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
+        check("Idle horde: empty retry queues allocate nothing on repeated render pumps", bytes == 0, "bytes=" + bytes);
+    }
+
     internal static void Run(Action<string, bool, string> check)
     {
         var saved = new Dictionary<FieldInfo, object>();
@@ -113,6 +233,7 @@ internal static class FullAuditEntityLifecycleRegressionTests
             set(typeof(NetGroups), "_getDraftByName", typeof(InfectedRegressionTests.Drafts).GetMethod("GetDraftByName"));
             Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
             GameBridge.ClearResolveCache(); UnityEngine.Time.unscaledTime = 100f;
+            CheckMovementBursts(check);
 
             // A fast frame may arrive while the local group builder is temporarily
             // unavailable. A following reliable frame can carry an older watermark;

@@ -493,8 +493,14 @@ internal static class PopulationRegressionTests
 
             scene.Container.Values.Remove(converter.GetType());
             GameBridge.ClearResolveCache();
-            Deliver("changing-role", 100, true, 34, 0);
-            Deliver("changing-role", 33, false, 0, 33);
+            NetUnits.BeginMovementBatch();
+            try
+            {
+                Deliver("changing-role", 93, false, 33, 0);
+                Deliver("changing-role", 100, true, 34, 0);
+                Deliver("changing-role", 33, false, 0, 33);
+            }
+            finally { NetUnits.EndMovementBatch(true); }
             bool keptPosition = person != null && person.Position.x == 90;
             scene.Container.Values[converter.GetType()] = converter;
             GameBridge.ClearResolveCache();
@@ -502,6 +508,18 @@ internal static class PopulationRegressionTests
             check("居民乱序：转职服务恢复后重试最新状态一次，期间旧包不能改写位置",
                 keptPosition && person.IsSoldier && converter.Soldiers == 2 && converter.Workers == 1,
                 "x=" + person?.Position.x + " soldiers=" + converter.Soldiers);
+            NetUnits.BeginMovementBatch();
+            try
+            {
+                Deliver("changing-role", 140, false, 35, 0);
+                Deliver("changing-role", 150, false, 36, 0);
+                Deliver("changing-role", 160, true, 37, 0);
+            }
+            finally { NetUnits.EndMovementBatch(true); }
+            check("居民积压：转职照常逐条生效，旧工人坐标不会覆盖新士兵",
+                person != null && person.IsSoldier && converter.Soldiers == 3 && converter.Workers == 2
+                    && person.Position.x == (NetGroups.Bound ? 140 : 160),
+                "x=" + person?.Position.x + " soldiers=" + converter.Soldiers + " workers=" + converter.Workers);
 
             var original = NetUnits.Spawn;
             try

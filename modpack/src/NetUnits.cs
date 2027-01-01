@@ -70,6 +70,14 @@ namespace IFZ.ModPack
         private static readonly HashSet<string> FastMoving = new HashSet<string>(StringComparer.Ordinal);
         private static int _pendingCursor;
         private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
+        private struct BatchedMovement
+        {
+            internal object Character;
+            internal float X, Z;
+        }
+        private static readonly Dictionary<string, BatchedMovement> Movements =
+            new Dictionary<string, BatchedMovement>(StringComparer.Ordinal);
+        private static bool _batchingMovement;
         private static readonly Newtonsoft.Json.JsonSerializerSettings SafeCharacterJsonSettings =
             new Newtonsoft.Json.JsonSerializerSettings
             {
@@ -206,6 +214,7 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
+            EndMovementBatch(false);
             ClearCombatGroups();
             Index.Clear();
             Definitions.Clear(); _definitionSlot = _positionSlot = 0; Pending.Clear(); _pendingCursor = 0;
@@ -471,6 +480,33 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------------ guest side
 
+        // Defer only replaceable position writes in a main-thread receive burst.
+        // Definitions, bindings, role changes, deaths and sequence checks stay ordered.
+        internal static void BeginMovementBatch()
+        {
+            _batchingMovement = true;
+        }
+
+        internal static void EndMovementBatch(bool apply)
+        {
+            if (!_batchingMovement) return;
+            _batchingMovement = false;
+            if (Movements.Count == 0) return;
+            try
+            {
+                if (!apply || !_bound) return;
+                foreach (var item in Movements)
+                {
+                    object character;
+                    if (!Index.TryGetValue(item.Key, out character)
+                        || !ReferenceEquals(character, item.Value.Character) || !GameBridge.Alive(character)
+                        || NetCombat.ResidentDeathReceived(item.Key)) continue;
+                    WritePosition(character, item.Value.X, item.Value.Z);
+                }
+            }
+            finally { Movements.Clear(); }
+        }
+
         /// <summary>
         /// Write the host's positions onto our own copy of the same people. Returns
         /// how many were driven; unknown ids are counted (those are people the host
@@ -488,6 +524,7 @@ namespace IFZ.ModPack
                 object character;
                 if (NetCombat.ResidentDeathReceived(state.Id))
                 {
+                    if (_batchingMovement) Movements.Remove(state.Id);
                     Pending.Remove(state.Id);
                     BeforeDefinition.Remove(state.Id);
                     if (Index.TryGetValue(state.Id, out character)) NetCombat.ApplyResidentDeath(state.Id, character);
@@ -516,6 +553,7 @@ namespace IFZ.ModPack
                         if (string.IsNullOrEmpty(state.Owner)) state.Owner = waiting.Owner;
                     }
                 }
+                if (_batchingMovement) Movements.Remove(state.Id);
                 if (!Index.TryGetValue(state.Id, out character) || !GameBridge.Alive(character))
                 {
                     Index.Remove(state.Id);
@@ -546,8 +584,14 @@ namespace IFZ.ModPack
                 Roles[state.Id] = state.Soldier;
                 // Soldiers walk through the group driver; their definitions still travel
                 // here so the group can reference the same native character identities.
-                if (state.Soldier && NetGroups.Bound || WritePosition(character, state.X, state.Z))
+                if (state.Soldier && NetGroups.Bound) applied++;
+                else if (_batchingMovement && state.FastSequence != 0U && !state.Soldier
+                    && !previousRole && string.IsNullOrEmpty(state.Info))
+                {
+                    Movements[state.Id] = new BatchedMovement { Character = character, X = state.X, Z = state.Z };
                     applied++;
+                }
+                else if (WritePosition(character, state.X, state.Z)) applied++;
                 RecordFastApplied(state);
             }
             _driven = applied;

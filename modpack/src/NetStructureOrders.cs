@@ -350,9 +350,8 @@ namespace IFZ.ModPack
         public static void Tick(float dt, Action<NetMessage> broadcast)
         {
             if (!IsActive() || IsGuest() || broadcast == null) return;
-            _clock += Math.Max(0f, dt); _fullClock += Math.Max(0f, dt);
-            if (_clock < 0.25f) return;
-            _clock = 0f;
+            _fullClock += Math.Max(0f, dt);
+            if (!NetCadence.Due(ref _clock, dt, .25f)) return;
             RefreshCandidates();
             List<object> structures = _candidates;
             var changed = new List<State>();

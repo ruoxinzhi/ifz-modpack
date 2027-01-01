@@ -23,7 +23,6 @@ public static class GameplayAuditRegressionTests
         PatchStateReloadRegressionTests.Run(check);
         DecisionRecoveryRegressionTests.Run(check);
         NetworkLatencyRegressionTests.Run(check);
-        NetFramePacingRegressionTests.Run(check);
         MultiRoomRegressionTests.Run(check);
         GuestFlowRegressionTests.Run(check);
         UiArtAuditRegressionTests.Run(check);

@@ -396,22 +396,25 @@ internal static class FullAuditBaselineFlowRegressionTests
                     guest.JoinOn(rx, 42);
                     typeof(NetSession).GetField("_phase", Hidden).SetValue(guest, NetPhase.Active);
                     var progress = new Progress(); int count = 0; bool ordered = true;
-                    host.OnWorldReady = () => host.BeginBaseline(Frames(progress, 4096));
+                    const int total = 4096, budget = 32;
+                    host.OnWorldReady = () => host.BeginBaseline(Frames(progress, total));
                     guest.OnUnits = m => ordered &= m.Payload[0] == (byte)count++;
                     guest.SendTo(new NetMessage(NetMsg.WorldReady, Array.Empty<byte>()));
-                    // Drive simulated guest time only on frames with data. At most 32 messages
-                    // can be dispatched per step; 4096 therefore take over 120 simulated seconds.
+                    // The host marks completion when it queues the marker, not when TCP
+                    // delivers it. A trickle of single packets must not consume one fake
+                    // second each. Allow a partial step only inside the last guest batch.
                     var watch = System.Diagnostics.Stopwatch.StartNew();
                     int steps = 0;
                     while (host.Active && guest.Active && !guest.WorldSynchronized && watch.ElapsedMilliseconds < 8000)
                     {
                         host.Tick(0f);
-                        if (rx.QueuedMessageCount >= 32 || host.WorldSynchronized && rx.HasPendingMessages)
+                        if (rx.QueuedMessageCount >= budget
+                            || host.WorldSynchronized && total - count < budget && rx.HasPendingMessages)
                         { guest.Tick(1f); steps++; }
                         else if (host.WorldSynchronized || !host.SendingBaseline || progress.Built % 128 == 0) Thread.Yield();
                     }
                     check("Real TCP baseline: sustained dispatch past two minutes still finishes in order",
-                        ordered && count == 4096 && guest.WorldSynchronized && host.WorldSynchronized && steps > 120,
+                        ordered && count == total && guest.WorldSynchronized && host.WorldSynchronized && steps > 120,
                         "count=" + count + " steps=" + steps + " guest=" + guest.Reason + " host=" + host.Reason);
                 }
             }

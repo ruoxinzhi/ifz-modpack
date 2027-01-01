@@ -117,6 +117,15 @@ internal static class BuildingBaselineRegressionTests
                     link.Sent.Exists(m => m.Type == NetMsg.Buildings && NetCmd.DecBuildings(m.Payload).Exists(op =>
                         op.Op == BuildingOp.OpProgress && op.Key == "before-host-42" && op.Progress >= .44f)),
                     "five 0.6 percentage point steps, updates=" + link.Sent.Count);
+                var scan = typeof(NetPatches).GetMethod("SyncBuildings", Static);
+                scan.Invoke(null, new object[] { .31f }); scan.Invoke(null, new object[] { .26f });
+                link.Sent.Clear();
+                objects.Objects[42].BuildWork.Progress = .68f;
+                scan.Invoke(null, new object[] { .18f }); scan.Invoke(null, new object[] { .26f });
+                check("建筑持续同步：波动帧经过第二个半秒边界，立即送出当前施工进度",
+                    link.Sent.Exists(m => m.Type == NetMsg.Buildings && NetCmd.DecBuildings(m.Payload).Exists(op =>
+                        op.Op == BuildingOp.OpProgress && op.Key == "before-host-42" && op.Progress >= .67f)),
+                    "updates=" + link.Sent.Count);
                 link.Sent.Clear();
                 objects.Objects[42].IsDone = true;
                 typeof(NetPatches).GetField("_syncClock", Static).SetValue(null, .11f);

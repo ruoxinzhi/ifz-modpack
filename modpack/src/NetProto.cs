@@ -46,6 +46,7 @@ namespace IFZ.ModPack
         public const byte FastBarrierGroups = 37; // reliable watermark before a reliable Groups state
         public const byte FastBarrierUnits = 38;  // reliable watermark before a reliable Units state
         public const byte BaselineProgress = 39;  // optional: zero opts in, positive ordered checkpoints are echoed after dispatch
+        public const byte Clock = 40; // optional, ordered host sample of native simulation time
     }
 
     /// <summary>Owns the wire bytes. Once constructed, do not mutate the payload:
@@ -63,7 +64,7 @@ namespace IFZ.ModPack
         internal ulong FastTimestamp;
         internal uint FastWatermark;
         internal bool HeartbeatHandled;
-        internal long ReceivedAt; // Local monotonic time when TCP finished reading an order or receipt.
+        internal long ReceivedAt; // Local Stopwatch ticks at receipt, never compared across machines.
 
         public NetMessage(byte type, byte[] payload) : this(type, payload, null) { }
 
