@@ -40,6 +40,36 @@ internal static class Program
             || set == null || set.ReturnType != typeof(void) || set.GetParameters().Single().ParameterType != typeof(float))
             throw new InvalidDataException("native day clock contract changed");
         Console.WriteLine("PASS native simulation step: one simulation and one calendar correction, original instructions retained");
+
+        var update = game.GetType("GameManager", true).GetMethod("Update", Type.EmptyTypes);
+        var body = PatchProcessor.GetOriginalInstructions(update, out _);
+        var simulator = game.GetType("Gameplay.Units.Movements.MovementSimulator");
+        int first = simulator == null ? body.FindIndex(i => i.Calls(tick))
+            : body.FindIndex(i => i.Calls(simulator.GetMethod("RequestUpdate", Type.EmptyTypes)));
+        int time = body.FindIndex(i => i.Calls(tick));
+        var transform = clock.GetMethod("SimulationInput", BindingFlags.NonPublic | BindingFlags.Static);
+        var network = mod.GetType("IFZ.ModPack.NetPatches", true);
+        var before = network.GetMethod("BeforeSimulation", Type.EmptyTypes);
+        var after = network.GetMethod("AfterSimulationClock", Type.EmptyTypes);
+        if (first < 3 || time < first || !body[first-3].Calls(game.GetType("ApplicationUtility", true).GetMethod("LogLowFps"))
+            || transform == null || before == null || after == null)
+            throw new InvalidDataException($"missing native input window (first={first}, time={time})");
+        List<CodeInstruction> Window(List<CodeInstruction> input) =>
+            ((IEnumerable<CodeInstruction>)transform.Invoke(null, new object[] { input })).ToList();
+        var patched = Window(body);
+        if (patched.Count != body.Count + 2 || !patched[first - 2].Calls(before) || !patched[time + 2].Calls(after)
+            || !patched.Where((step, i) => i != first - 2 && i != time + 2).SequenceEqual(body)
+            || !Window(patched).SequenceEqual(patched))
+            throw new InvalidDataException($"expected one network window: {first}, {time}, edits={patched.Count-body.Count}");
+        var unknown = new List<CodeInstruction>(body);
+        unknown.RemoveAt(time);
+        if (!Window(unknown).SequenceEqual(unknown))
+            throw new InvalidDataException("network input must leave an unknown GameManager.Update alone");
+        unknown = new List<CodeInstruction>(body);
+        unknown.RemoveAt(first - 3);
+        if (!Window(unknown).SequenceEqual(unknown))
+            throw new InvalidDataException("network input must retain the native guard boundary");
+        Console.WriteLine($"PASS native network window: after guards, before {body[first].operand}, directly after clock");
     }
 
     private static int Main(string[] args)

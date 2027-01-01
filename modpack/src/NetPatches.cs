@@ -1566,34 +1566,69 @@ namespace IFZ.ModPack
                 _hostSessionSnapshot.Length - _hostSessions.Count);
         }
 
-        internal static void TickEarlyInput() { TickInputPrefix(true); }
+        private static int _runnerInputFrame = -1;
+
+        public static void BeforeSimulation()
+        {
+            if (_session == null || !SessionActive) return;
+            ModPackRunner.SafeTick("net-before-simulation", () =>
+            {
+                // Unity does not order these two Update methods. If the runner
+                // went first, borrow late slots instead of opening another frame.
+                if (TickInputPrefix(_runnerInputFrame != Time.frameCount, true)
+                    && GuestCommandsReady && _session.CanApplySimulationClock)
+                    NetClock.ApplyFreshSample();
+            });
+        }
+
+        public static void AfterSimulationClock()
+        {
+            if (!_hosting || _session == null || NetRoom.Count == 0) return;
+            ModPackRunner.SafeTick("net-after-clock", () =>
+            {
+                if (CanProcessInput()) BroadcastClock();
+            });
+        }
+
+        internal static void TickEarlyInput()
+        {
+            _runnerInputFrame = Time.frameCount;
+            TickInputPrefix(true);
+        }
         internal static void TickLateInput() { TickInputPrefix(false); }
 
-        private static void TickInputPrefix(bool early)
+        private static bool CanProcessInput()
         {
             if (!_applied || _s == null || _session == null || _guestScenePending || _guestCityLoad != null
                 || _nativeSavesInProgress != 0 || GameplayPersistence.NativeSaveInProgress
-                || !GameStarted() || SceneSwitching() || GameplayPersistence.NativeLoadInProgress) return;
+                || !GameStarted() || SceneSwitching() || GameplayPersistence.NativeLoadInProgress) return false;
             // Let the normal tick resolve pending disconnects and save transitions first.
             lock (MainThreadWorkGate)
-                if (!_postedWorkOpen || _postedWorkActive != 0 || _mainThreadWork.Count != 0) return;
-            SteamP2P.PumpInput(early);
+                return _postedWorkOpen && _postedWorkActive == 0 && _mainThreadWork.Count == 0;
+        }
+
+        private static bool TickInputPrefix(bool early, bool simulation = false)
+        {
+            if (!CanProcessInput()) return false;
+            if (early || !simulation) SteamP2P.PumpInput(early);
             NetBuild.BeginReplicaBatch();
             try
             {
-                if (!_hosting) PumpInputPrefix(_session, early);
+                if (!_hosting) PumpInputPrefix(_session, early, simulation);
                 else
                 {
                     int count = SnapshotHostSessions();
-                    for (int i = 0; i < count && _hosting; i++) PumpInputPrefix(_hostSessionSnapshot[i], early);
+                    for (int i = 0; i < count && _hosting; i++) PumpInputPrefix(_hostSessionSnapshot[i], early, simulation);
                 }
             }
             finally { NetBuild.EndReplicaBatch(); }
+            return true;
         }
 
-        private static void PumpInputPrefix(NetSession session, bool early)
+        private static void PumpInputPrefix(NetSession session, bool early, bool simulation)
         {
-            if (early) session?.PumpEarlyInput();
+            if (simulation) session?.PumpSimulationInput(early);
+            else if (early) session?.PumpEarlyInput();
             else session?.PumpLateInput();
         }
 

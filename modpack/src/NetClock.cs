@@ -40,6 +40,7 @@ namespace IFZ.ModPack
             Harmony.UnpatchAll(HarmonyId);
 #if !IFZ_OFFLINE_HARNESS
             InstallStep();
+            InstallSimulationInput();
 #endif
             Type setter = ReflectionUtil.FindType("UI.Clock.TimeSpeedSetter");
             if (setter == null) return;
@@ -54,7 +55,55 @@ namespace IFZ.ModPack
         }
 
 #if !IFZ_OFFLINE_HARNESS
-        private static bool _stepInstalled;
+        private static bool _stepInstalled, _simulationInputInstalled;
+
+        private static void InstallSimulationInput()
+        {
+            _simulationInputInstalled = false;
+            try
+            {
+                var update = ReflectionUtil.FindType("GameManager")?.GetMethod("Update",
+                    BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (update != null && update.ReturnType == typeof(void))
+                {
+                    var patch = typeof(NetClock).GetMethod(nameof(SimulationInput), BindingFlags.Static | BindingFlags.NonPublic);
+                    Harmony.Patch(update, null, null, new HarmonyMethod(patch));
+                }
+                if (!_simulationInputInstalled) ModPackLog.Warn("Native network window changed; using runner input only");
+            }
+            catch (Exception e) { ModPackLog.Warn("Native network window unavailable: " + e.Message); }
+        }
+
+        // Keep the game's scene, load and fatal-error guards. Process the queue
+        // before RequestUpdate wakes the movement thread, and timestamp the
+        // resulting clock before the rest of the controllers can stall.
+        private static IEnumerable<CodeInstruction> SimulationInput(IEnumerable<CodeInstruction> instructions)
+        {
+            var code = new List<CodeInstruction>(instructions);
+            bool Call(CodeInstruction op, string type, string name) => op.operand is MethodInfo method
+                && method.DeclaringType?.FullName == type && method.Name == name && method.ReturnType == typeof(void)
+                && !method.IsStatic && method.GetParameters().Length == 0 && op.Calls(method);
+            bool LoadsController(int at) => at >= 3 && code[at - 2].opcode == OpCodes.Ldarg_0
+                && code[at - 1].opcode == OpCodes.Ldfld;
+            int clock = code.FindIndex(op => Call(op, "Controllers.Time.TimeController", "CustomUpdate"));
+            if (!LoadsController(clock)) return code;
+            // 0.26.12.2 goes straight from LogLowFps to the clock. Newer builds
+            // first wake the movement thread; never insert between those calls.
+            int first = Call(code[clock - 3], "Gameplay.Units.Movements.MovementSimulator", "RequestUpdate")
+                ? clock - 3 : clock;
+            if (!LoadsController(first) || !(code[first - 3].operand is MethodInfo guard)
+                || guard.DeclaringType?.FullName != "ApplicationUtility" || guard.Name != "LogLowFps"
+                || !guard.IsStatic || guard.ReturnType != typeof(void) || !code[first - 3].Calls(guard)) return code;
+            var before = typeof(NetPatches).GetMethod(nameof(NetPatches.BeforeSimulation));
+            var after = typeof(NetPatches).GetMethod(nameof(NetPatches.AfterSimulationClock));
+            if (code.Exists(op => op.Calls(before) || op.Calls(after))) return code;
+            for (int i = first - 2; i <= clock; i++)
+                if (code[i].labels.Count != 0 || code[i].blocks.Count != 0) return code;
+            code.Insert(clock + 1, new CodeInstruction(OpCodes.Call, after));
+            code.Insert(first - 2, new CodeInstruction(OpCodes.Call, before));
+            _simulationInputInstalled = true;
+            return code;
+        }
 
         private static void InstallStep()
         {
@@ -336,7 +385,8 @@ namespace IFZ.ModPack
         {
             if (!_precise || !_aligned || !(raw > 0f)) return raw;
             if (HostSpeed <= 0f || LocalDay() != HostDay) return 0f;
-            float remaining = (float)((_sampleGameplay - _hostEpoch) - (_gameplay() - _guestEpoch)) + Project(now);
+            float observed = (float)((_sampleGameplay - _hostEpoch) - (_gameplay() - _guestEpoch));
+            float remaining = observed + Project(now);
             if (remaining <= 0f) return 0f;
             // A proportional correction in real seconds, not a fraction per frame.
             // Stay within native's 100 ms step even when a long frame clips time.
@@ -347,7 +397,15 @@ namespace IFZ.ModPack
             float dt = raw / localSpeed;
             float step = raw + (remaining - raw) * Math.Min(1f, dt * 5f);
             float limit = Math.Min(localSpeed, HostSpeed) * .1f;
-            return Math.Min(remaining, Math.Min(step, Math.Min(raw * 1.5f, limit)));
+            // Up to one extra tick can repay work already confirmed by the host.
+            // Prediction alone must never push the old 1.5x correction any faster.
+            float catchUp = Math.Max(raw * 1.5f, Math.Min(raw * 2f, observed));
+            return Math.Min(remaining, Math.Min(step, Math.Min(catchUp, limit)));
+        }
+
+        internal static void ApplyFreshSample()
+        {
+            if (_precise && _fresh) Apply();
         }
 
         private static void ApplyPrecision()

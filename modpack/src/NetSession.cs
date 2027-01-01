@@ -33,10 +33,10 @@ namespace IFZ.ModPack
         public const float WorldLoadTimeoutSec = 600f;
         private const int MaxMessagesPerTick = 32;
         private const int InputPrefixLimit = 8;
-        private enum InputWindow { Inactive, Early, Regular, Late }
+        private enum InputWindow { Inactive, SimulationEarly, Early, Regular, SimulationLate, Late }
         private InputWindow _inputWindow;
         private bool _pumping;
-        private int _messagesLeft;
+        private int _messagesLeft, _prefixLeft;
         private const int OutboundBytesPerTick = 192 * 1024, MaxDeferredBytes = 16 * 1024 * 1024;
         private const int MaxDeferredMessages = 4096;
         private IEnumerator<NetMessage> _baselineSource;
@@ -923,7 +923,7 @@ namespace IFZ.ModPack
             _pumping = true;
             try
             {
-                bool early = _inputWindow == InputWindow.Early;
+                bool early = _inputWindow == InputWindow.Early || _inputWindow == InputWindow.SimulationEarly;
                 if (!early) _messagesLeft = MaxMessagesPerTick;
                 _inputWindow = InputWindow.Inactive;
                 TickSession(link, unscaledDt, early);
@@ -977,27 +977,49 @@ namespace IFZ.ModPack
                 && _linkFailure == null && link.Connected;
         }
 
+        internal bool CanApplySimulationClock
+        { get { return !_pumping && _inputWindow != InputWindow.Inactive && CanPumpInput(_link); } }
+
+        internal void PumpSimulationInput(bool early)
+        {
+            // TCP's reader can add orders during a long controller update. Split
+            // this frame's early or late allowance with the runner. Steam/RTC
+            // keep one native poll per window and their normal LateUpdate flush.
+            if (_link is NetLink tcp)
+            {
+                if (tcp.HasPendingMessages) PumpInput(early, true);
+            }
+            else if (early) PumpEarlyInput();
+        }
+
         internal void PumpEarlyInput() { PumpInput(true); }
         internal void PumpLateInput() { PumpInput(false); }
 
         // A regular Tick arms one late poll and the next frame's early poll.
         // Steam has a shared room queue polled by NetPatches before this loop;
         // TCP uses its reader thread. Only WebRTC needs a per-link poll here.
-        private void PumpInput(bool early)
+        private void PumpInput(bool early, bool simulation = false)
         {
             var link = _link;
-            if (_pumping || (_inputWindow != InputWindow.Regular && !(early && _inputWindow == InputWindow.Late))
+            var split = early ? InputWindow.SimulationEarly : InputWindow.SimulationLate;
+            bool resume = !simulation && _inputWindow == split;
+            bool nextFrame = early && (_inputWindow == InputWindow.Late || _inputWindow == InputWindow.SimulationLate);
+            if (_pumping || (!resume && !nextFrame && _inputWindow != InputWindow.Regular)
                 || !(link is INetOrderedInbox inbox) || !CanPumpInput(link)) return;
             _pumping = true;
-            _inputWindow = early ? InputWindow.Early : InputWindow.Late;
-            if (early) _messagesLeft = MaxMessagesPerTick;
+            _inputWindow = simulation ? split : early ? InputWindow.Early : InputWindow.Late;
+            if (!resume)
+            {
+                if (early) _messagesLeft = MaxMessagesPerTick;
+                _prefixLeft = InputPrefixLimit;
+            }
             try
             {
                 var rtc = link as WebRtcDataChannelLink;
-                if (_messagesLeft > 0)
+                if (_messagesLeft > 0 && _prefixLeft > 0)
                 {
                     if (rtc != null) rtc.PumpIncoming(InputPrefixLimit, beginFrame: early);
-                    if (CanPumpInput(link)) DrainInbox(link, InputPrefixLimit, inbox);
+                    if (CanPumpInput(link)) DrainInbox(link, _prefixLeft, inbox);
                 }
                 // A full dispatch budget must not block unused send slots.
                 if (!CanPumpInput(link)) return;
@@ -1035,6 +1057,7 @@ namespace IFZ.ModPack
                         : msg.Type != NetMsg.CmdResult && msg.Type != NetMsg.Clock))) break;
                 if (!link.TryReceive(out msg)) break;
                 _messagesLeft--;
+                if (interactive != null) _prefixLeft--;
                 _receivedReply = true;
                 _sinceLastRecv = 0f;
                 try
@@ -1428,7 +1451,7 @@ namespace IFZ.ModPack
             }
             _loadingCity = _cityOffered = false;
             _inputWindow = InputWindow.Inactive;
-            _messagesLeft = 0;
+            _messagesLeft = _prefixLeft = 0;
             _hostSaving = false;
             _worldReadySent = _baselineReceived = WorldSynchronized = false;
             _peerWorldReady = false; _worldLoadClock = 0f;

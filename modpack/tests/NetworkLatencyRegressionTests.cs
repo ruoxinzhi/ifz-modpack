@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
@@ -10,6 +11,7 @@ using IFZ.ModPack;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
+using ClockFixture = NativeClockRegressionTests.NativeClock;
 
 internal static class NetworkLatencyRegressionTests
 {
@@ -35,7 +37,7 @@ internal static class NetworkLatencyRegressionTests
         LatencySummary(check);
         TcpHeartbeatWithoutUnity(check);
         EarlyTcpOrders(check);
-        LateTcpOrders(check);
+        WithPostedWork(() => LateTcpRoom(check));
         HostRelayOrderUsesMeasuredLatency(check);
         StalledGuestMotion(check);
         GroupDelivery(check);
@@ -195,6 +197,7 @@ internal static class NetworkLatencyRegressionTests
                     ordered && last >= 33 && last <= 34, "last=" + last);
 
                 guest.Tick(.01f); guest.PumpLateInput();
+                WithPostedWork(() => SimulationPause(check, host, guest, client));
                 socket.Send(new NetMessage(NetMsg.Roster, new byte[0]));
                 if (!SpinWait.SpinUntil(() => client.HasPendingMessages, 2000)) throw new Exception("missing roster");
                 socket.Send(NetCmd.EncResult(2, true, "ok"));
@@ -228,9 +231,67 @@ internal static class NetworkLatencyRegressionTests
         finally { listener.Stop(); }
     }
 
+    private static void SimulationPause(Action<string, bool, string> check, NetSession host, NetSession guest, NetLink client)
+    {
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(Time), typeof(NetClock), typeof(ClockFixture),
+            typeof(NetRoom), typeof(ZenjectExtensions.Installers.GameInitializer), typeof(ZenjectExtensions.Installers.ScenesManager)))
+        {
+            Set(typeof(NetPatches), "_session", host);
+            Set(typeof(NetPatches), "_s", new MultiplayerSection { Enabled = true });
+            Set(typeof(NetPatches), "_hosting", true);
+            Set(typeof(NetPatches), "_applied", true);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+            NetRoom.Reset(); NetRoom.Add("p1", host);
+            NetClock.ResetRoom(); NetClock.BindPrecision(typeof(ClockFixture));
+            Set(typeof(NetClock), "_bound", true);
+            Set(typeof(NetClock), "_speed", typeof(ClockFixture).GetProperty("Speed"));
+            Set(typeof(NetClock), "_changerInstance", new ClockFixture());
+            Set(typeof(NetClock), "_setSpeed", typeof(ClockFixture).GetMethod("SetSpeedMultiplier"));
+            ClockFixture.Day = 8; ClockFixture.DayLengthInSeconds = 720; ClockFixture.Speed = 0;
+            ClockFixture.SetCurrentDayGts(410);
+            NetPatches.AfterSimulationClock();
+            NetPatches.AfterSimulationClock();
+            bool arrived = SpinWait.SpinUntil(() => {
+                while (client.TryReceive(out var frame))
+                    if (frame.Type == NetMsg.Clock)
+                    {
+                        var r = new NetReader(frame.Payload);
+                        return r.I32() == 8 && r.F32() == 410 && r.I32() == 720 && r.F32() == 0;
+                    }
+                return false;
+            }, 1000);
+            check("Native clock: the host sends its pause before the rest of the world runs", arrived, "arrived=" + arrived);
+            host.SendTo(NetClock.Capture());
+            if (!SpinWait.SpinUntil(() => {
+                while (((INetOrderedInbox)client).TryPeek(out var frame))
+                {
+                    if (frame.Type == NetMsg.Clock) return true;
+                    if (frame.Type != NetMsg.Ping && frame.Type != NetMsg.Pong) throw new Exception("unexpected frame before pause");
+                    client.TryReceive(out _);
+                }
+                return false;
+            }, 1000)) throw new Exception("missing TCP pause");
+            Set(typeof(NetPatches), "_session", guest);
+            Set(typeof(NetPatches), "_hosting", false);
+            Time.frameCount++;
+            Set(typeof(NetPatches), "_guestReadySent", true);
+            typeof(NetSession).GetField("_worldReadySent", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(guest, true);
+            ClockFixture.Speed = 7; ClockFixture.SetCurrentDayGts(409);
+            int samples = 0;
+            guest.OnClock = msg => { samples++; NetClock.Receive(msg, 0); };
+            NetPatches.BeforeSimulation();
+            check("Native clock: the guest resumes from a hitch paused, before consuming a stale 7x step",
+                samples == 1 && ClockFixture.Speed == 0 && ClockFixture.CurrentDayGameplaySeconds == 410,
+                "samples=" + samples + " speed=" + ClockFixture.Speed);
+            guest.OnClock = null;
+            guest.Tick(.01f); guest.PumpLateInput();
+        }
+    }
+
     private static void EarlyTcpBarriers(Action<string, bool, string> check, NetSession host, Func<int> last)
     {
-        using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(Ifz.SaveHandler),
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(Time), typeof(Ifz.SaveHandler),
             typeof(ZenjectExtensions.Installers.GameInitializer), typeof(ZenjectExtensions.Installers.ScenesManager)))
         {
             Set(typeof(NetPatches), "_session", host);
@@ -248,28 +309,38 @@ internal static class NetworkLatencyRegressionTests
             {
                 Action[] saved = queue.ToArray();
                 queue.Clear();
+                void StartFrame()
+                {
+                    Time.frameCount++;
+                    NetPatches.BeforeSimulation();
+                    NetPatches.TickEarlyInput();
+                }
                 try
                 {
                     Set(typeof(NetPatches), "_postedWorkOpen", false);
-                    NetPatches.TickEarlyInput();
+                    StartFrame();
                     Set(typeof(NetPatches), "_postedWorkOpen", true);
                     Set(typeof(NetPatches), "_nativeSavesInProgress", 1);
-                    NetPatches.TickEarlyInput();
+                    StartFrame();
                     Set(typeof(NetPatches), "_nativeSavesInProgress", 0);
                     Ifz.SaveHandler.LoadingData = true;
-                    NetPatches.TickEarlyInput();
+                    StartFrame();
                     Ifz.SaveHandler.LoadingData = false;
                     ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
-                    NetPatches.TickEarlyInput();
+                    StartFrame();
                     ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
                     check("Early input: shutdown, save, load and scene switching leave TCP orders untouched",
                         last() == 0, "last=" + last());
                     bool ran = false;
                     NetPatches.Post(() => ran = true);
-                    NetPatches.TickEarlyInput();
+                    StartFrame();
                     check("Early input: posted main-thread cleanup precedes new commands without running early",
                         !ran && queue.Count == 1 && last() == 0, "ran=" + ran + " last=" + last());
                     typeof(NetPatches).GetMethod("DrainMainThreadWork", Hidden).Invoke(null, null);
+                    Time.frameCount++;
+                    NetPatches.BeforeSimulation();
+                    check("Native input: a host running simulation before the runner starts with the queued orders",
+                        ran && last() == 8, "last before native work=" + last());
                     NetPatches.TickEarlyInput();
                     check("Early input: a ready host resumes once the previous work is drained",
                         ran && last() == 8, "ran=" + ran + " last=" + last());
@@ -283,7 +354,7 @@ internal static class NetworkLatencyRegressionTests
         }
     }
 
-    private static void LateTcpOrders(Action<string, bool, string> check)
+    private static void WithPostedWork(Action test)
     {
         var queue = (Queue<Action>)typeof(NetPatches).GetField("_mainThreadWork", Hidden).GetValue(null);
         lock (typeof(NetPatches).GetField("MainThreadWorkGate", Hidden).GetValue(null))
@@ -294,7 +365,7 @@ internal static class NetworkLatencyRegressionTests
             {
                 // Like Apply, a new room gets its own live work queue after prior shutdown.
                 typeof(NetPatches).GetMethod("OpenPostedWork", Hidden).Invoke(null, null);
-                LateTcpRoom(check);
+                test();
             }
             finally
             {
@@ -314,7 +385,7 @@ internal static class NetworkLatencyRegressionTests
         listener.Start();
         try
         {
-            using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(Application),
+            using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(Time), typeof(Application),
                 typeof(QualitySettings), typeof(OnDemandRendering), typeof(PlayerPrefs),
                 typeof(ZenjectExtensions.Installers.GameInitializer), typeof(ZenjectExtensions.Installers.ScenesManager)))
             using (var client = NetLink.Connect("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port))
@@ -419,9 +490,62 @@ internal static class NetworkLatencyRegressionTests
                 check("TCP display: early dispatch preserves an uncapped game and the stored preference",
                     Application.targetFrameRate == -1 && QualitySettings.vSyncCount == 0
                     && OnDemandRendering.renderFrameInterval == 1 && PlayerPrefs.GetInt("FrameRateTarget") == 75, "");
+                Set(typeof(NetPatches), "_applied", true);
+                CheckSimulationOrder(check, host, client, socket);
             }
         }
         finally { listener.Stop(); }
+    }
+
+    private static void CheckSimulationOrder(Action<string, bool, string> check, NetSession host, NetLink client, NetLink socket)
+    {
+        // QueuedMessageCount includes a reservation while the TCP reader is still
+        // filling the last payload. Wait for complete frames before each callback.
+        var incoming = (ConcurrentQueue<NetMessage>)typeof(NetLink).GetField("_inbox",
+            BindingFlags.Instance | BindingFlags.NonPublic).GetValue(socket);
+        int delivered = 0, sent = 0;
+        bool ordered = true;
+        host.OnCommand = msg => ordered &= new NetReader(msg.Payload).U16() == ++delivered;
+        void Send(int count)
+        {
+            for (int i = 0; i < count; i++) client.Send(NetCmd.EncSquadMove(77, 2, 3, (ushort)++sent));
+            if (!SpinWait.SpinUntil(() => incoming.Count >= sent - delivered, 2000))
+                throw new Exception("missing split input burst");
+        }
+        host.Tick(.01f); NetPatches.TickLateInput();
+        Time.frameCount++;
+        Send(3);
+        NetPatches.BeforeSimulation();
+        int first = delivered;
+        Send(8);
+        NetPatches.TickEarlyInput(); NetPatches.TickEarlyInput();
+        check("Native first: commands arriving during simulation use only the five unspent early slots",
+            first == 3 && delivered == 8 && ordered, "before=" + first + " after=" + delivered);
+        host.Tick(.01f); NetPatches.TickLateInput();
+        Time.frameCount++;
+        NetPatches.TickEarlyInput(); host.Tick(.01f);
+        Send(3);
+        NetPatches.BeforeSimulation(); NetPatches.BeforeSimulation();
+        first = delivered;
+        Send(8);
+        NetPatches.TickLateInput(); NetPatches.TickLateInput();
+        check("Runner first: simulation and LateUpdate share eight slots, without reopening the frame",
+            first == 14 && delivered == 19 && ordered, "before=" + first + " after=" + delivered);
+        host.Tick(.01f);
+        check("Native input: the regular tick drains the remainder once in order", ordered && delivered == sent,
+            "delivered=" + delivered + " sent=" + sent);
+        Time.frameCount++;
+        NetPatches.TickEarlyInput(); host.Tick(.01f);
+        Send(1);
+        NetPatches.BeforeSimulation();
+        Send(1);
+        // The runner's late poll is optional. A regular tick must arm the
+        // next early poll even if the late callback was skipped entirely.
+        bool held = delivered == sent - 1;
+        Time.frameCount++;
+        NetPatches.BeforeSimulation();
+        check("Native input: skipping LateUpdate cannot strand the next frame's first order",
+            held && ordered && delivered == sent, "held=" + held + " delivered=" + delivered + " sent=" + sent);
     }
 
     private static void RelayBeforePeers(Action<string, bool, string> check)

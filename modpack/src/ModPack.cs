@@ -579,7 +579,7 @@ namespace IFZ.ModPack
         /// layer is logged at WARN (repeat failures collapse into a counter instead of flooding the
         /// log), and the tally is surfaced on the ready line.
         /// </summary>
-        private static void SafeTick(string layer, Action tick)
+        internal static void SafeTick(string layer, Action tick)
         {
             try { tick(); }
             catch (Exception e)

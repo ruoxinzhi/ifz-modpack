@@ -6,7 +6,7 @@ using IFZ.ModPack;
 
 internal static class NativeClockRegressionTests
 {
-    private sealed class NativeClock
+    internal sealed class NativeClock
     {
         public static int Day { get; set; }
         public static float Hour { get; set; }
@@ -211,6 +211,31 @@ internal static class NativeClockRegressionTests
             "before=" + waiting + " after=" + applied);
         NetClock.ResetRoom();
         check("客机模拟：换房后不沿用上个房间的进度", Step(.07f, now + hz) == .07f && !NetClock.Following, "");
+        // One real second of work went missing on the guest at 7x. The host
+        // continues at 7x, with a new observation every 200 ms. Changing just
+        // the time of day cannot satisfy the cumulative simulation check.
+        NativeClock.GameplayTime = 10f;
+        NativeClock.SetCurrentDayGts(100);
+        now = System.Diagnostics.Stopwatch.GetTimestamp() - 3 * hz;
+        Sample(100, 0, 8, 6000); // Establish the epoch without projecting in-flight time.
+        Sample(100, 7, 8, 6000);
+        float speculative = Step(.07f, now + hz);
+        bool bounded = speculative <= .1051f;
+        long resume = now + hz;
+        for (int frame = 0; frame < 90; frame++)
+        {
+            now = resume + frame * hz / 60;
+            if (frame % 12 == 0) Sample(107 + frame * 7f / 60, 7, 8, 6007 + frame * 7f / 60);
+            long tick = resume + (frame + 1) * hz / 60;
+            float step = Step(7f / 60, tick);
+            bounded &= step > 0 && step <= 14f / 60 && step <= .7f;
+            NativeClock.GameplayTime += step;
+            NativeClock.SetCurrentDayGts(NativeClock.CurrentDayGameplaySeconds + NetClock.DayStep(step, tick));
+        }
+        check("客机模拟：停顿一秒后在持续变动的房主进度下补完已观测工作，预测部分保持限速",
+            bounded && NativeClock.GameplayTime >= 27.15f && NativeClock.GameplayTime <= 27.501f,
+            "guest=" + NativeClock.GameplayTime + " target=27.5 prediction=" + speculative);
+        NetClock.ResetRoom();
     }
 
     private static void CheckMidnight(Action<string, bool, string> check, NativeClock native)
