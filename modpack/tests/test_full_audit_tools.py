@@ -227,6 +227,31 @@ class LobbyToolBoundaries(unittest.TestCase):
             server.server_close()
             worker.join(3)
 
+    def test_relay_half_close_does_not_truncate_a_reply_or_wait_forever(self):
+        for reply in (True, False):
+            host, sender = socket.socketpair()
+            guest, receiver = socket.socketpair()
+            with host, sender, guest, receiver:
+                sender.settimeout(3)
+                receiver.settimeout(3)
+                left = self.lobby.RelayPeer(host, ("127.0.0.1", 1), "host", "ABC234")
+                right = self.lobby.RelayPeer(guest, ("127.0.0.1", 2), "guest", "ABC234")
+                self.lobby._relay_pair(left, right)
+                pumps = [threading.Thread(target=self.lobby._relay_pump, args=pair, daemon=True)
+                         for pair in [(left, right), (right, left)]]
+                for pump in pumps:
+                    pump.start()
+                sender.shutdown(socket.SHUT_WR)
+                self.assertEqual(receiver.recv(1), b"")
+                if reply:
+                    receiver.sendall(b"!")
+                    receiver.shutdown(socket.SHUT_WR)
+                    self.assertEqual(sender.recv(1), b"!")
+                self.assertEqual(sender.recv(1), b"")
+                for pump in pumps:
+                    pump.join(2)
+                    self.assertFalse(pump.is_alive())
+
     def test_two_simultaneous_guests_cannot_pair_the_same_host_tunnel(self):
         lobby = self.lobby
         host_socket, host_client = socket.socketpair()

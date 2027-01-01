@@ -340,9 +340,14 @@ namespace IFZ.ModPack
             if (remaining <= 0f) return 0f;
             // A proportional correction in real seconds, not a fraction per frame.
             // Stay within native's 100 ms step even when a long frame clips time.
-            float dt = raw / HostSpeed;
+            // A late clock may update HostSpeed between Apply and the next native
+            // tick. raw was scaled by the multiplier actually in effect locally.
+            float localSpeed = _multiplier();
+            if (!(localSpeed > 0f)) return 0f;
+            float dt = raw / localSpeed;
             float step = raw + (remaining - raw) * Math.Min(1f, dt * 5f);
-            return Math.Min(remaining, Math.Min(step, Math.Min(raw * 1.5f, HostSpeed * .1f)));
+            float limit = Math.Min(localSpeed, HostSpeed) * .1f;
+            return Math.Min(remaining, Math.Min(step, Math.Min(raw * 1.5f, limit)));
         }
 
         private static void ApplyPrecision()

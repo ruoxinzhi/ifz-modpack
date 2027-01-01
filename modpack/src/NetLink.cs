@@ -132,6 +132,9 @@ namespace IFZ.ModPack
         private TcpClient _client;
         private TcpListener _pendingListener;
         private NetworkStream _stream;
+        // Owned by the CONNECT worker until Attach, then only by the reader.
+        private readonly byte[] _readBuffer = new byte[8192];
+        private int _readOffset, _readEnd;
         private Thread _reader, _writer;
         private bool _writerStarted, _writeSignalDisposed;
         private readonly object _outboxGate = new object();
@@ -166,9 +169,10 @@ namespace IFZ.ModPack
             new ConcurrentDictionary<ushort, long>();
         private readonly NetLatencySamples _roundTrips = new NetLatencySamples();
         NetLatencySamples INetLatency.RoundTrips { get { return _roundTrips; } }
-        private int _probeId = -1;
-        private long _probeStart;
-        private volatile float _probeMs = -1f;
+        private long _firstProbeStart, _secondProbeStart;
+        private float _firstProbeMs = -1f, _secondProbeMs = -1f;
+        private const int ProbeBudgetMs = 300;
+        private const int ProbeSpacingMs = 20;
 
         /// <summary>Rough end-to-end latency of the link, -1 until first pong.</summary>
         public float RttMs { get { return _roundTrips.SmoothedMs; } }
@@ -463,7 +467,7 @@ namespace IFZ.ModPack
                 client = link.CreatePendingClient();
                 if (cancelled != null)
                     cancellation = new Timer(delegate { if (cancelled()) link.Dispose(); }, null, 0, 100);
-                OpenTunnel(client, host, port, requestLine, timeoutMs);
+                link.OpenTunnel(client, host, port, requestLine, timeoutMs);
                 if (cancelled != null && cancelled()) { error = "cancelled"; link.Dispose(); return null; }
                 link.Attach(client);
                 return link;
@@ -486,7 +490,7 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void OpenTunnel(TcpClient client, string host, int port, string requestLine, int timeoutMs)
+        private void OpenTunnel(TcpClient client, string host, int port, string requestLine, int timeoutMs)
         {
             Stopwatch deadline = Stopwatch.StartNew();
             IAsyncResult connect = client.BeginConnect(host, port, null, null);
@@ -499,24 +503,28 @@ namespace IFZ.ModPack
             byte[] request = Encoding.ASCII.GetBytes(requestLine + "\r\nHost: " + host + ":" + port
                 + "\r\nProxy-Connection: keep-alive\r\n\r\n");
             stream.Write(request, 0, request.Length);
-            var head = new StringBuilder();
-            while (head.Length < 2048)
+            const int maxHeader = 2048;
+            while (_readEnd < maxHeader)
             {
                 int remaining = timeoutMs - (int)deadline.ElapsedMilliseconds;
                 if (remaining <= 0) throw new IOException("relay response timeout");
                 stream.ReadTimeout = remaining;
-                int next = stream.ReadByte();
-                if (next < 0) throw new IOException("relay closed the connection");
-                head.Append((char)next);
-                int n = head.Length;
-                if (n < 4 || head[n - 4] != '\r' || head[n - 3] != '\n'
-                    || head[n - 2] != '\r' || head[n - 1] != '\n') continue;
-                string status = head.ToString().Split('\r')[0];
-                if (!status.StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)
-                    && !status.StartsWith("HTTP/1.0 200 ", StringComparison.Ordinal))
-                    throw new IOException("relay refused: " + status);
-                stream.ReadTimeout = -1; stream.WriteTimeout = -1;
-                return;
+                int start = _readEnd;
+                int read = stream.Read(_readBuffer, start, maxHeader - start);
+                if (read == 0) throw new IOException("relay closed the connection");
+                _readEnd += read;
+                for (int i = Math.Max(start, 3); i < _readEnd; i++)
+                {
+                    if (_readBuffer[i - 3] != '\r' || _readBuffer[i - 2] != '\n'
+                        || _readBuffer[i - 1] != '\r' || _readBuffer[i] != '\n') continue;
+                    _readOffset = i + 1; // Keep any game frames already in the same TCP segment.
+                    string status = Encoding.ASCII.GetString(_readBuffer, 0, Array.IndexOf(_readBuffer, (byte)'\r', 0, i));
+                    if (!status.StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)
+                        && !status.StartsWith("HTTP/1.0 200 ", StringComparison.Ordinal))
+                        throw new IOException("relay refused: " + status);
+                    stream.ReadTimeout = -1; stream.WriteTimeout = -1;
+                    return;
+                }
             }
             throw new IOException("relay response header too large");
         }
@@ -572,7 +580,7 @@ namespace IFZ.ModPack
                     {
                         TcpClient client = link.CreatePendingClient();
                         if (client == null) return;
-                        OpenTunnel(client, host, port, requestLine, 5000);
+                        link.OpenTunnel(client, host, port, requestLine, 5000);
                         link.Attach(client);
                     }
                     catch (Exception e)
@@ -907,7 +915,7 @@ namespace IFZ.ModPack
                     byte type = header[4];
                     ReserveInbox(total);
                     reservedBytes = total;
-                    byte[] payload = new byte[total - 1];
+                    byte[] payload = total == 1 ? Array.Empty<byte>() : new byte[total - 1];
                     if (payload.Length > 0) ReadExact(payload, payload.Length);
                     var message = new NetMessage(type, payload);
                     if (type == NetMsg.Command || type == NetMsg.CmdResult || type == NetMsg.Clock)
@@ -923,9 +931,7 @@ namespace IFZ.ModPack
                         if (probesLeft > 0 && (id == 0 || id == ushort.MaxValue))
                         {
                             probesLeft--;
-                            if (type == NetMsg.Pong && Volatile.Read(ref _probeId) == id)
-                                _probeMs = (float)((Stopwatch.GetTimestamp() - Interlocked.Read(ref _probeStart))
-                                    * 1000d / Stopwatch.Frequency);
+                            if (type == NetMsg.Pong) RecordRelayProbe(id, Stopwatch.GetTimestamp());
                             ReleaseReserved(reservedBytes);
                             reservedBytes = 0;
                             continue;
@@ -951,36 +957,71 @@ namespace IFZ.ModPack
             int offset = 0;
             while (offset < count)
             {
-                int n = _stream.Read(buffer, offset, count - offset);
+                if (_readOffset < _readEnd)
+                {
+                    int take = Math.Min(count - offset, _readEnd - _readOffset);
+                    Buffer.BlockCopy(_readBuffer, _readOffset, buffer, offset, take);
+                    _readOffset += take;
+                    offset += take;
+                    continue;
+                }
+                // Never wait to fill a batch. Large payloads go directly into their
+                // reserved array; one small read may cover many complete frames.
+                bool direct = count - offset >= _readBuffer.Length;
+                int n = direct ? _stream.Read(buffer, offset, count - offset)
+                               : _stream.Read(_readBuffer, 0, _readBuffer.Length);
                 if (n <= 0) throw new IOException("peer closed the stream");
                 unchecked { _receiveRevision++; }
-                offset += n;
+                if (direct) offset += n;
+                else { _readOffset = 0; _readEnd = n; }
             }
         }
 
         // -------------------------------------------------------------- pump
 
+        private void RecordRelayProbe(ushort id, long received)
+        {
+            lock (_inboxGate)
+            {
+                long sent = id == 0 ? _firstProbeStart : _secondProbeStart;
+                if (sent == 0 || received < sent
+                    || received - _firstProbeStart > ProbeBudgetMs * Stopwatch.Frequency / 1000) return;
+                float ms = (float)((received - sent) * 1000d / Stopwatch.Frequency);
+                if (id == 0) _firstProbeMs = ms;
+                else _secondProbeMs = ms;
+                Monitor.PulseAll(_inboxGate);
+            }
+        }
+
         // Join worker only, before NetSession owns this tunnel. Measure two real
         // guest-relay-host round trips, without putting samples into live HUD RTT.
         internal float MeasureRelay(Func<bool> cancelled)
         {
-            var timer = Stopwatch.StartNew();
-            float worst = 0;
-            for (int sample = 0; sample < 2; sample++)
+            if (!Connected || cancelled()) return float.MaxValue;
+            lock (_inboxGate) _firstProbeStart = Stopwatch.GetTimestamp();
+            if (!TrySend(NetMessage.Ping(0))) return float.MaxValue;
+            // Keep the samples separate on fast routes. A longer RTT must not
+            // consume the second sample's entire share of the 300 ms deadline.
+            while (Connected && !cancelled())
             {
-                ushort id = sample == 0 ? (ushort)0 : ushort.MaxValue;
-                _probeMs = -1f;
-                Interlocked.Exchange(ref _probeStart, Stopwatch.GetTimestamp());
-                Volatile.Write(ref _probeId, id);
-                if (!TrySend(NetMessage.Ping(id))) return float.MaxValue;
-                while (_probeMs < 0)
+                lock (_inboxGate)
                 {
-                    if (!Connected || cancelled() || timer.ElapsedMilliseconds >= 300) return float.MaxValue;
-                    Thread.Sleep(3);
+                    if (_firstProbeMs >= 0 && _secondProbeMs >= 0) return Math.Max(_firstProbeMs, _secondProbeMs);
+                    long now = Stopwatch.GetTimestamp();
+                    int elapsed = (int)((now - _firstProbeStart) * 1000 / Stopwatch.Frequency);
+                    if (elapsed >= ProbeBudgetMs) break;
+                    if (_secondProbeStart == 0 && (_firstProbeMs >= 0 || elapsed >= ProbeSpacingMs))
+                        _secondProbeStart = now;
+                    else
+                    {
+                        int until = _secondProbeStart == 0 ? ProbeSpacingMs : ProbeBudgetMs;
+                        Monitor.Wait(_inboxGate, Math.Min(ProbeSpacingMs, until - elapsed));
+                        continue;
+                    }
                 }
-                worst = Math.Max(worst, _probeMs);
+                if (!TrySend(NetMessage.Ping(ushort.MaxValue))) break;
             }
-            return worst;
+            return float.MaxValue;
         }
 
         bool INetOrderedInbox.TryPeek(out NetMessage message) { return _inbox.TryPeek(out message); }

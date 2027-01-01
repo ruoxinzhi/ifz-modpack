@@ -197,6 +197,18 @@ internal static class NativeClockRegressionTests
         check("客机模拟：回到旧日期后恢复模拟，暂停期间相等的累计值合法",
             NativeClock.Day == 6 && NativeClock.CurrentDayGameplaySeconds == 643 && Step(.07f, now + hz / 50) > 0,
             "day=" + NativeClock.Day + " time=" + NativeClock.GameplayTime);
+        // Late input can deliver a faster clock after Apply. The next native step
+        // still uses the old multiplier, even if it follows a long render stall.
+        Sample(644, 1, 6, 1);
+        var faster = new NetWriter().I32(6).F32(646).I32(720).F32(7).F32(3).Build();
+        NetClock.Receive(new NetMessage(NetMsg.Clock, faster) { ReceivedAt = now }, 80);
+        float waiting = Step(.1f, now + hz / 10);
+        bool oldSpeed = NativeClock.Speed == 1;
+        NetClock.Apply();
+        float applied = Step(.7f, now + hz / 10);
+        check("客机模拟：晚帧加速包到达但尚未应用时，卡顿补偿仍遵守本机旧倍速上限",
+            oldSpeed && waiting > 0 && waiting <= .1f && NativeClock.Speed == 7 && applied > .1f && applied <= .7f,
+            "before=" + waiting + " after=" + applied);
         NetClock.ResetRoom();
         check("客机模拟：换房后不沿用上个房间的进度", Step(.07f, now + hz) == .07f && !NetClock.Following, "");
     }

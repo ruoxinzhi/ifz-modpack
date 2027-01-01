@@ -31,6 +31,7 @@ internal static class NetworkLatencyRegressionTests
         ParallelDirectRoutes(check);
         LanRoomUsesDirectTcp(check);
         RelayBeforePeers(check);
+        RelayTunnelTraffic(check);
         LatencySummary(check);
         TcpHeartbeatWithoutUnity(check);
         EarlyTcpOrders(check);
@@ -43,6 +44,87 @@ internal static class NetworkLatencyRegressionTests
         SteamSendFailure(check);
         SteamSingleChunkBurstAndCachedBridge(check);
         TransportDisplay(check);
+    }
+
+    private static void RelayTunnelTraffic(Action<string, bool, string> check)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        try
+        {
+            for (int mode = 0; mode < 4; mode++)
+            using (var link = NetLink.Tunnel("127.0.0.1", port, "CONNECT /relay?room=ABC234&role=guest HTTP/1.1"))
+            using (var peer = listener.AcceptTcpClient())
+            {
+                peer.ReceiveTimeout = 2000;
+                var stream = peer.GetStream();
+                using (var request = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII, false, 1024, true))
+                    while (!string.IsNullOrEmpty(request.ReadLine())) { }
+                var response = new List<byte>(System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n\r\n"));
+                if (mode == 0)
+                {
+                    // The CONNECT terminator and the first game header can each span reads.
+                    stream.Write(response.ToArray(), 0, response.Count - 1);
+                    response = new List<byte> { 10, 0, 0, 0, 2, NetMsg.Command, 0, 0, 0, 0 };
+                }
+                stream.Write(response.ToArray());
+                if (!SpinWait.SpinUntil(() => link.Connected, 2000)) throw new Exception(link.LastError);
+                if (mode == 0)
+                {
+                    bool ordered = SpinWait.SpinUntil(() => link.HasPendingMessages, 2000);
+                    var burst = new List<byte> { 2, NetMsg.Command, 1 };
+                    for (int i = 2; i < 128; i++)
+                        burst.AddRange(new byte[] { 0, 0, 0, 2, NetMsg.Command, (byte)i });
+                    burst.AddRange(new byte[] { 0, 0, 0, 1, NetMsg.BaselineReady });
+                    stream.Write(burst.ToArray());
+                    for (int i = 0; i <= 128; i++)
+                    {
+                        NetMessage msg = null;
+                        ordered &= SpinWait.SpinUntil(() => link.TryReceive(out msg), 1000)
+                            && (i == 128 ? msg.Type == NetMsg.BaselineReady && msg.Payload.Length == 0
+                                : msg.Type == NetMsg.Command && msg.ReceivedAt > 0 && msg.Payload[0] == i);
+                        if (!ordered) break;
+                    }
+                    int reads = ((INetReceiveProgress)link).ReceiveRevision;
+                    check("Relay: a coalesced burst survives CONNECT and a split header without per-frame socket reads",
+                        ordered && reads < 64 && link.QueuedMessageBytes == 0, "ordered=" + ordered + " reads=" + reads);
+                    continue;
+                }
+                if (mode == 3)
+                {
+                    float cancelled = link.MeasureRelay(() => true);
+                    link.Send(new NetMessage(NetMsg.Bye, null));
+                    byte[] first = new byte[5];
+                    stream.ReadExactly(first);
+                    check("Relay: an already cancelled join sends no probe before shutdown",
+                        cancelled == float.MaxValue && first[4] == NetMsg.Bye, "first type=" + first[4]);
+                    continue;
+                }
+                // Hold the return path until both requests have crossed the uplink.
+                float result = -1;
+                var probe = new Thread(() => result = link.MeasureRelay(() => false)) { IsBackground = true };
+                probe.Start();
+                SpinWait.SpinUntil(() => peer.Available >= 14 || !probe.IsAlive, 1000);
+                bool both = peer.Available >= 14;
+                if (both)
+                {
+                    byte[] wire = new byte[14];
+                    stream.ReadExactly(wire);
+                    both = wire[4] == NetMsg.Ping && wire[5] == 0 && wire[6] == 0
+                        && wire[11] == NetMsg.Ping && wire[12] == 255 && wire[13] == 255;
+                    wire[4] = wire[11] = NetMsg.Pong;
+                    if (mode == 2) wire[12] = wire[13] = 0;
+                    stream.Write(wire);
+                }
+                bool done = probe.Join(1000);
+                check(mode == 1 ? "Relay: both round trips fit one selection window even on a delayed return path"
+                    : "Relay: two copies of the same pong cannot qualify a route",
+                    done && both && (mode == 1 ? result > 0 && result <= 300 : result == float.MaxValue)
+                    && !link.HasPendingMessages && link.RttMs < 0, "both=" + both + " ms=" + result);
+            }
+        }
+        finally { listener.Stop(); }
     }
 
     private static void EarlyTcpOrders(Action<string, bool, string> check)
