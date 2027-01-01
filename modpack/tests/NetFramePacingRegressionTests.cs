@@ -92,6 +92,25 @@ internal static class NetFramePacingRegressionTests
                 && !string.IsNullOrEmpty(NetFramePacing.Status), NetFramePacing.Status);
 
             started = NetFramePacing.TryEnable(out reason);
+            Frames(288, 120);
+            Frames(1, 10);
+            NetFramePacing.Tick(true); // Same Unity frame; not another hitch.
+            bool isolated = NetFramePacing.Enabled;
+            Frames(60, 120);
+            Frames(1, 15);
+            check("Frame pacing: repeated stalls spanning sample windows restore normal rendering despite a healthy mean",
+                started && isolated && !NetFramePacing.Enabled && Matches(30, 0, 1), NetFramePacing.Status);
+            NetFramePacing.Disable();
+
+            started = NetFramePacing.TryEnable(out reason);
+            Frames(1, 15);
+            for (int i = 0; i < 180; i++) { Frames(1, 110); Frames(1, 132); }
+            Frames(1, 15);
+            check("Frame pacing: restart forgets earlier stalls; mild variation and separated hitches do not disable",
+                started && NetFramePacing.Enabled && Matches(120, 0, 4), NetFramePacing.Status);
+            NetFramePacing.Disable();
+
+            started = NetFramePacing.TryEnable(out reason);
             Application.targetFrameRate = 75;
             NetFramePacing.Tick(true);
             check("Frame pacing: an external FPS change wins while the old render interval is restored",

@@ -789,9 +789,13 @@ namespace IFZ.ModPack
             {
                 GroupState state = states[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
-                // Fast group frames carry the roster too. A late live correction must
-                // not undo a newer projection, but terminal retirements still apply.
-                if (FastAlreadyApplied(state) || (state.Members > 0 && ReliableStateIsStale(state))) continue;
+                // Waiting for the builder or roster must not let an older packet
+                // replace this group's pending update. Allow the retry itself.
+                uint previous;
+                if (AppliedFastSequences.TryGetValue(state.Id, out previous) && IsStale(state, previous)) continue;
+                GroupState waiting;
+                if (PendingGroups.TryGetValue(state.Id, out waiting) && !ReferenceEquals(waiting, state)
+                    && IsStale(state, SequenceOf(waiting))) continue;
                 if (accepted != null) accepted.Add(state);
                 object group;
                 if (state.Members <= 0)
@@ -844,31 +848,28 @@ namespace IFZ.ModPack
             return followed;
         }
 
-        private static bool FastAlreadyApplied(GroupState state)
+        private static uint SequenceOf(GroupState state)
         {
-            if (state == null || state.FastSequence == 0U) return false;
-            uint previous;
-            return AppliedFastSequences.TryGetValue(state.Id, out previous)
-                && !IsNewerFastSequence(state.FastSequence, previous);
+            return state.FastSequence == 0U ? state.FastWatermark : state.FastSequence;
+        }
+
+        private static bool IsStale(GroupState state, uint previous)
+        {
+            // Ordered corrections can share a watermark. Reliable retirements
+            // still apply even if a live frame has overtaken them.
+            return state.FastSequence == 0U
+                ? state.Members > 0 && IsNewerFastSequence(previous, state.FastWatermark)
+                : !IsNewerFastSequence(state.FastSequence, previous);
         }
 
         private static void RecordFastApplied(GroupState state)
         {
             if (state == null || string.IsNullOrEmpty(state.Id)) return;
-            uint next = state.FastSequence == 0U
-                ? state.FastWatermark : state.FastSequence;
+            uint next = SequenceOf(state);
             uint previous;
             if (AppliedFastSequences.TryGetValue(state.Id, out previous)
                 && IsNewerFastSequence(previous, next)) return;
             AppliedFastSequences[state.Id] = next;
-        }
-
-        private static bool ReliableStateIsStale(GroupState state)
-        {
-            if (state == null || state.FastSequence != 0U) return false;
-            uint applied;
-            return AppliedFastSequences.TryGetValue(state.Id, out applied)
-                && IsNewerFastSequence(applied, state.FastWatermark);
         }
 
         private static bool IsNewerFastSequence(uint candidate, uint previous)

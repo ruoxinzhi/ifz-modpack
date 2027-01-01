@@ -38,6 +38,7 @@ internal static class FullAuditNativeHookInstallationRegressionTests
                             if (patch.Contains("|" + type.FullName + "." + method.Name + "|"))
                                 allBodies &= !method.IsAbstract && method.GetMethodBody() != null;
             check("Construction hook installation: registered native resource methods all have executable IL", allBodies, "abstract-slot regression");
+            CheckSicknessAuthority(resolved, check);
         }
         finally
         {
@@ -50,6 +51,58 @@ internal static class FullAuditNativeHookInstallationRegressionTests
 
     private static bool Registered(Type type, string name)
     { return Harmony.Active.Contains(Owner + type.FullName + "." + name + "|True|False"); }
+
+    private static void CheckSicknessAuthority(Dictionary<string, Type> resolved, Action<string, bool, string> check)
+    {
+        var observer = Harmony.PrefixInstalled;
+        var active = NetPopulation.Active;
+        var guest = NetPopulation.GuestMode;
+        bool bound = NetPopulation.Bound;
+        var gates = new Dictionary<string, Func<bool>>();
+        try
+        {
+            resolved["Controllers.Sickness.SicknessController"] = typeof(Sickness);
+            Harmony.PrefixInstalled = (method, prefix) =>
+            {
+                if (method.DeclaringType == typeof(Sickness))
+                    gates.Add(method.Name, (Func<bool>)prefix.CreateDelegate(typeof(Func<bool>)));
+            };
+            NetPopulation.Install();
+            bool connected = true, replica = true;
+            NetPopulation.Active = () => connected;
+            NetPopulation.GuestMode = () => replica;
+            // An unguarded native method runs. Exercise the actual registered prefixes across role changes.
+            bool Runs(string method) => !gates.TryGetValue(method, out var gate) || gate();
+            bool MutatesWorld() => Runs("KillAndTurn") || Runs("MakeCitizensSick")
+                || Runs("SetCriticalSick") || Runs("RemoveVaccineFromStockroom");
+            bool NormalSimulation() => Runs("KillAndTurn") && Runs("MakeCitizensSick")
+                && Runs("SetCriticalSick") && Runs("RemoveVaccineFromStockroom");
+            check("Guest authority: sunset, meal and vaccine callbacks cannot roll casualties or erase stock",
+                !MutatesWorld() && Runs("UpdateSickness") && Runs("HealCitizens"), "guest keeps native healing");
+            connected = false;
+            check("Guest authority: reconnecting is not permission to decide resident deaths", !MutatesWorld(), "recovering");
+            replica = false;
+            check("Guest authority: single player resumes local sickness decisions", NormalSimulation(), "offline");
+            connected = true;
+            check("Guest authority: the host still resolves all native sickness decisions", NormalSimulation(), "host");
+        }
+        finally
+        {
+            NetPopulation.Active = active; NetPopulation.GuestMode = guest;
+            typeof(NetPopulation).GetProperty("Bound").SetValue(null, bound);
+            Harmony.PrefixInstalled = observer;
+        }
+    }
+
+    private sealed class Sickness
+    {
+        private void UpdateSickness() { }
+        private void HealCitizens() { }
+        private void KillAndTurn() { }
+        private void MakeCitizensSick() { }
+        private void SetCriticalSick() { }
+        private void RemoveVaccineFromStockroom() { }
+    }
 
     // The native Structure slot is abstract. Both overriding bodies must be hooked,
     // including Building's empty implementation, rather than the abstract slot.

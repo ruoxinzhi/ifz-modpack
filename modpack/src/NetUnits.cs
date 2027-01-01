@@ -61,6 +61,10 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, RefreshStamp> LastSentAt = new Dictionary<string, RefreshStamp>();
         private static readonly Dictionary<string, object> LastSentCharacters = new Dictionary<string, object>();
         private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
+        // A fast movement can beat its reliable creation packet. Keep at most one
+        // second of distinct IDs at the normal 400 x 10 Hz budget, outside spawn retries.
+        private const int MaxBeforeDefinition = 400 * NetDelta.SendHz;
+        private static readonly Dictionary<string, UnitState> BeforeDefinition = new Dictionary<string, UnitState>();
         private static readonly Dictionary<string, uint> AppliedFastSequences =
             new Dictionary<string, uint>(StringComparer.Ordinal);
         private static readonly HashSet<string> FastMoving = new HashSet<string>(StringComparer.Ordinal);
@@ -207,7 +211,7 @@ namespace IFZ.ModPack
             Definitions.Clear(); _definitionSlot = _positionSlot = 0; Pending.Clear(); _pendingCursor = 0;
             LastSentState.Clear(); LastSentAt.Clear();
             LastSentCharacters.Clear();
-            AppliedFastSequences.Clear();
+            AppliedFastSequences.Clear(); BeforeDefinition.Clear();
             FastMoving.Clear();
             Roles.Clear();
             RosterCache.Clear();
@@ -481,48 +485,68 @@ namespace IFZ.ModPack
             {
                 UnitState state = units[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
-                if (FastAlreadyApplied(state)) continue;
                 object character;
                 if (NetCombat.ResidentDeathReceived(state.Id))
                 {
                     Pending.Remove(state.Id);
+                    BeforeDefinition.Remove(state.Id);
                     if (Index.TryGetValue(state.Id, out character)) NetCombat.ApplyResidentDeath(state.Id, character);
                     Index.Remove(state.Id); Roles.Remove(state.Id);
                     RecordFastApplied(state);
                     continue;
                 }
+                uint previous;
+                if (AppliedFastSequences.TryGetValue(state.Id, out previous) && IsStale(state, previous)) continue;
+                // The role travels with the position. An old definition may fill in
+                // missing identity data but must never undo a newer conversion.
+                UnitState waiting;
+                if ((Pending.TryGetValue(state.Id, out waiting) || BeforeDefinition.TryGetValue(state.Id, out waiting))
+                    && !ReferenceEquals(waiting, state))
+                {
+                    if (IsStale(state, SequenceOf(waiting)))
+                    {
+                        if (string.IsNullOrEmpty(state.Info) || !string.IsNullOrEmpty(waiting.Info)) continue;
+                        waiting.Info = state.Info;
+                        if (string.IsNullOrEmpty(waiting.Owner)) waiting.Owner = state.Owner;
+                        state = waiting;
+                    }
+                    else
+                    {
+                        if (string.IsNullOrEmpty(state.Info)) state.Info = waiting.Info;
+                        if (string.IsNullOrEmpty(state.Owner)) state.Owner = waiting.Owner;
+                    }
+                }
                 if (!Index.TryGetValue(state.Id, out character) || !GameBridge.Alive(character))
                 {
                     Index.Remove(state.Id);
                     Roles.Remove(state.Id);
-                    UnitState definition;
-                    if (!string.IsNullOrEmpty(state.Info)) Pending[state.Id] = state;
-                    if (!Pending.TryGetValue(state.Id, out definition)) definition = state;
-                    definition.X = state.X; definition.Z = state.Z;
-                    definition.Owner = state.Owner; definition.Soldier = state.Soldier;
-                    character = Spawn == null || string.IsNullOrEmpty(definition.Info) ? null : Spawn(definition);
+                    if (string.IsNullOrEmpty(state.Info))
+                    {
+                        if (state.FastSequence != 0U && (BeforeDefinition.Count < MaxBeforeDefinition
+                            || BeforeDefinition.ContainsKey(state.Id))) BeforeDefinition[state.Id] = state;
+                        _missing++; continue;
+                    }
+                    BeforeDefinition.Remove(state.Id);
+                    Pending[state.Id] = state;
+                    character = Spawn == null ? null : Spawn(state);
                     if (!GameBridge.Alive(character)) { _missing++; continue; }
                     Index[state.Id] = character;
                 }
-                Pending.Remove(state.Id);
-                bool stalePosition = ReliablePositionIsStale(state);
+                BeforeDefinition.Remove(state.Id);
                 if (!string.IsNullOrEmpty(state.Owner)) NetPopulation.Bind(character, state.Owner);
                 bool previousRole;
                 if (!Roles.TryGetValue(state.Id, out previousRole))
+                    previousRole = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false);
+                if (previousRole != state.Soldier && !NetPopulation.SyncRole(character, state.Soldier))
                 {
-                    bool currentRole = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false);
-                    if (currentRole != state.Soldier && !NetPopulation.SyncRole(character, state.Soldier)) continue;
-                    Roles[state.Id] = state.Soldier;
+                    Pending[state.Id] = state;
+                    continue;
                 }
-                else if (previousRole != state.Soldier)
-                {
-                    if (!NetPopulation.SyncRole(character, state.Soldier)) continue;
-                    Roles[state.Id] = state.Soldier;
-                }
+                Pending.Remove(state.Id);
+                Roles[state.Id] = state.Soldier;
                 // Soldiers walk through the group driver; their definitions still travel
                 // here so the group can reference the same native character identities.
-                if (!stalePosition
-                    && (state.Soldier && NetGroups.Bound || WritePosition(character, state.X, state.Z)))
+                if (state.Soldier && NetGroups.Bound || WritePosition(character, state.X, state.Z))
                     applied++;
                 RecordFastApplied(state);
             }
@@ -530,31 +554,26 @@ namespace IFZ.ModPack
             return applied;
         }
 
-        private static bool FastAlreadyApplied(UnitState state)
+        private static uint SequenceOf(UnitState state)
         {
-            if (state == null || state.FastSequence == 0U) return false;
-            uint previous;
-            return AppliedFastSequences.TryGetValue(state.Id, out previous)
-                && !IsNewerFastSequence(state.FastSequence, previous);
+            return state.FastSequence == 0U ? state.FastWatermark : state.FastSequence;
+        }
+
+        private static bool IsStale(UnitState state, uint previous)
+        {
+            // Equal watermarks are valid ordered corrections; equal fast IDs are duplicates.
+            return state.FastSequence == 0U ? IsNewerFastSequence(previous, state.FastWatermark)
+                : !IsNewerFastSequence(state.FastSequence, previous);
         }
 
         private static void RecordFastApplied(UnitState state)
         {
             if (state == null || string.IsNullOrEmpty(state.Id)) return;
-            uint next = state.FastSequence == 0U
-                ? state.FastWatermark : state.FastSequence;
+            uint next = SequenceOf(state);
             uint previous;
             if (AppliedFastSequences.TryGetValue(state.Id, out previous)
                 && IsNewerFastSequence(previous, next)) return;
             AppliedFastSequences[state.Id] = next;
-        }
-
-        private static bool ReliablePositionIsStale(UnitState state)
-        {
-            if (state == null || state.FastSequence != 0U) return false;
-            uint applied;
-            return AppliedFastSequences.TryGetValue(state.Id, out applied)
-                && IsNewerFastSequence(applied, state.FastWatermark);
         }
 
         private static bool IsNewerFastSequence(uint candidate, uint previous)

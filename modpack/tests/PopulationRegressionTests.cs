@@ -445,6 +445,7 @@ internal static class PopulationRegressionTests
             check("居民镜像：解散后原人物转回工人且只注册一次",
                 person != null && !person.IsSoldier && converter.Workers == 1,
                 "不能杀死解散成员或每包重复AddWorker");
+            ReorderedResidents(check, converter, scene);
             converter.Soldiers = converter.Workers = 0; converter.DelayGroup = true;
             state.Id = "role-before-group"; state.Soldier = true;
             NetUnits.Apply(new List<UnitState> { state });
@@ -458,6 +459,83 @@ internal static class PopulationRegressionTests
             if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
             else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
             GameBridge.ClearResolveCache();
+        }
+    }
+
+    private static void ReorderedResidents(Action<string, bool, string> check,
+        Gameplay.Units.Characters.CharactersConverter converter, Zenject.SceneContext scene)
+    {
+        using (var session = new NetSession(NetRole.Client, "resident-order"))
+        {
+            typeof(NetPatches).GetMethod("Wire", BindingFlags.NonPublic | BindingFlags.Static)
+                .Invoke(null, new object[] { session });
+            void Deliver(string id, int x, bool soldier, uint seq, uint watermark, string info = "")
+            {
+                var message = NetCmd.EncUnits(new List<UnitState> {
+                    new UnitState { Id = id, Owner = "p1", Soldier = soldier, X = x, Info = info } });
+                message.FastSequence = seq;
+                message.FastWatermark = watermark;
+                session.OnUnits(message);
+            }
+
+            converter.Soldiers = converter.Workers = 0;
+            Deliver("changing-role", 80, true, 32, 0);
+            Deliver("changing-role", 40, false, 0, 31, "{}");
+            var person = NetUnits.Find("changing-role") as Resident;
+            check("居民乱序：晚到的旧工人快照不能让新士兵退组",
+                person != null && person.IsSoldier && converter.Soldiers == 1 && converter.Workers == 0,
+                "soldiers=" + converter.Soldiers + " workers=" + converter.Workers);
+            Deliver("changing-role", 90, false, 0, 32);
+            Deliver("changing-role", 80, true, 32, 0);
+            check("居民乱序：同水位的可靠解散仍生效，重复快包不能重新入伍",
+                person != null && !person.IsSoldier && person.Position.x == 90 && converter.Workers == 1,
+                "workers=" + converter.Workers);
+
+            scene.Container.Values.Remove(converter.GetType());
+            GameBridge.ClearResolveCache();
+            Deliver("changing-role", 100, true, 34, 0);
+            Deliver("changing-role", 33, false, 0, 33);
+            bool keptPosition = person != null && person.Position.x == 90;
+            scene.Container.Values[converter.GetType()] = converter;
+            GameBridge.ClearResolveCache();
+            NetUnits.ApplyPending(); NetUnits.ApplyPending();
+            check("居民乱序：转职服务恢复后重试最新状态一次，期间旧包不能改写位置",
+                keptPosition && person.IsSoldier && converter.Soldiers == 2 && converter.Workers == 1,
+                "x=" + person?.Position.x + " soldiers=" + converter.Soldiers);
+
+            var original = NetUnits.Spawn;
+            try
+            {
+                bool ready = false;
+                NetUnits.Spawn = row => ready && row.Info == "{}" ? new Resident { Id = row.Id } : null;
+                Deliver("late-home", 10, false, 0, 40, "{}");
+                Deliver("late-home", 60, false, 43, 0);
+                Deliver("late-home", 50, false, 42, 0);
+                ready = true;
+                NetUnits.ApplyPending();
+                var late = NetUnits.Find("late-home") as Resident;
+                check("居民乱序：等住处就绪期间只保留最新位置和创建资料",
+                    late != null && late.Position.x == 60, "x=" + late?.Position.x);
+                Deliver("late-home", 45, false, 41, 0);
+                check("居民乱序：补建成功后仍拒绝排队期间的旧快包",
+                    late != null && late.Position.x == 60, "x=" + late?.Position.x);
+
+                Deliver("late-info", 70, true, 51, 0);
+                Deliver("late-info", 20, false, 0, 50, "{}");
+                var first = NetUnits.Find("late-info") as Resident;
+                check("居民乱序：快包先到时旧定义只补齐身份，不能覆盖新职业",
+                    first != null && first.IsSoldier, "soldier=" + first?.IsSoldier);
+
+                NetUnits.Spawn = row => row.Owner == "p1" && row.Info == "{}" ? new Resident { Id = row.Id } : null;
+                NetUnits.Apply(new List<UnitState> {
+                    new UnitState { Id = "late-owner", FastSequence = 55, X = 85 },
+                    new UnitState { Id = "late-owner", FastWatermark = 54, Owner = "p1", Info = "{}", X = 20 }
+                });
+                var owned = NetUnits.Find("late-owner") as Resident;
+                check("居民乱序：名册晚到后用可靠定义补齐缺失的归属，保留新位置",
+                    owned != null && owned.Position.x == 85, "x=" + owned?.Position.x);
+            }
+            finally { NetUnits.Spawn = original; }
         }
     }
 

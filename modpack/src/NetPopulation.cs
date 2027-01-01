@@ -61,6 +61,11 @@ namespace IFZ.ModPack
             consumers += Hook("Gameplay.Units.FoodConsuming.FoodConsumer", "TryToConsumeVaccine", "ResourcesPrefix");
             consumers += Hook("Controllers.Sickness.CharacterSickness", "TryToConsumeMedicines", "ResourcesPrefix");
             Hook("Controllers.CharacterLogic.CitizensController", "ConsumeMedicine", "CitizenPrefix");
+            // Sunset, meals and vaccine unlocks can kill residents or clear the stockroom
+            // without going through ResourcesPrefix. Keep healing, research and UI callbacks live.
+            foreach (string method in new[] { "KillAndTurn", "MakeCitizensSick", "SetCriticalSick", "RemoveVaccineFromStockroom" })
+                if (Hook("Controllers.Sickness.SicknessController", method, nameof(SicknessDecisionPrefix)) == 0)
+                    ModPackLog.Warn("guest sickness guard unavailable: " + method);
             Type converter = ReflectionUtil.FindType("Gameplay.Units.Characters.CharactersConverter");
             MethodInfo toWorker = converter == null ? null : converter.GetMethod("ConvertToWorker", Instance);
             if (toWorker != null)
@@ -405,6 +410,9 @@ namespace IFZ.ModPack
             }
             return false;
         }
+
+        // A reconnecting guest still owns a replica even while its transport is inactive.
+        public static bool SicknessDecisionPrefix() { return !IsGuest(); }
 
         public static bool ResourcesPrefix(object __instance, object[] __args)
         {

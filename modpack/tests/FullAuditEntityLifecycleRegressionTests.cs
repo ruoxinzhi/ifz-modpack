@@ -107,13 +107,67 @@ internal static class FullAuditEntityLifecycleRegressionTests
             var squads = new Gameplay.Units.SquadsController();
             scene.Container.Values[squads.GetType()] = squads;
             var builder = new Builder();
-            scene.Container.Values[typeof(Gameplay.Units.GroupBuilder)] = builder;
             var drafts = new InfectedRegressionTests.Drafts();
             set(typeof(NetGroups), "_build", typeof(Builder).GetMethod("Build"));
             set(typeof(NetGroups), "_groupsConfig", drafts);
             set(typeof(NetGroups), "_getDraftByName", typeof(InfectedRegressionTests.Drafts).GetMethod("GetDraftByName"));
             Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
             GameBridge.ClearResolveCache(); UnityEngine.Time.unscaledTime = 100f;
+
+            // A fast frame may arrive while the local group builder is temporarily
+            // unavailable. A following reliable frame can carry an older watermark;
+            // it must not replace the newer frame that is waiting for a retry.
+            var waitingFast = new GroupState
+            {
+                Id = "audit-ordering-pending", Draft = "inf_human", Members = 1,
+                X = 20f, FastSequence = 20U
+            };
+            NetGroups.Apply(new List<GroupState> { waitingFast });
+            scene.Container.Values[typeof(Gameplay.Units.GroupBuilder)] = builder;
+            GameBridge.ClearResolveCache();
+            var olderReliable = new GroupState
+            {
+                Id = waitingFast.Id, Draft = waitingFast.Draft, Members = waitingFast.Members,
+                X = 2f, FastWatermark = 19U
+            };
+            var accepted = new List<GroupState>();
+            NetGroups.Apply(new List<GroupState> { olderReliable }, accepted);
+            check("Group ordering: an older reliable frame cannot replace a pending newer fast frame",
+                accepted.Count == 0 && NetGroups.ByHostId(waitingFast.Id) == null,
+                "accepted=" + accepted.Count + " spawned=" + (NetGroups.ByHostId(waitingFast.Id) != null));
+            NetGroups.ApplyPending();
+            Group settledOrdering = NetGroups.ByHostId(waitingFast.Id) as Group;
+            check("Group ordering: the pending fast frame is eventually applied after spawn recovers",
+                settledOrdering != null && Math.Abs(settledOrdering.transform.position.x - 20f) < .01f,
+                "x=" + (settledOrdering == null ? float.NaN : settledOrdering.transform.position.x));
+
+            var savedPeers = NetPeerRegistry.Snapshot();
+            try
+            {
+                NetPeerRegistry.Reset(); NetPeerRegistry.StartHost("host", "owner-test-h");
+                var prior = NetPeerRegistry.Snapshot();
+                string joining = NetPeerRegistry.Join("new", "owner-test-p").Owner;
+                var full = NetPeerRegistry.Snapshot();
+                var arriving = new GroupState { Id = "new-seat-squad", Members = 1, Draft = "inf_human", Owner = joining };
+                var npc = new GroupState { Id = "no-seat-group", Members = 1, Draft = "inf_human" };
+                byte[] plain = NetCmd.EncGroups(new List<GroupState> { arriving, npc }).Payload;
+                arriving.Name = "新玩家的小队";
+                byte[] named = NetCmd.EncGroups(new List<GroupState> { arriving }).Payload;
+                NetPeerRegistry.ApplyRoster(prior);
+                NetHorde.ApplyPhysicalGroupsWithOrder(plain, 24U, 1UL, 0U);
+                bool noError = true;
+                try { NetHorde.ApplyPhysicalGroupsWithOrder(named, 25U, 2UL, 0U); }
+                catch (InvalidOperationException) { noError = false; }
+                check("Group ordering: a fast frame ahead of its roster cannot create an NPC for another player or reject a valid name",
+                    noError && NetGroups.ByHostId(arriving.Id) == null && NetGroups.ByHostId(npc.Id) != null,
+                    "named=" + noError + " misclassified=" + (NetGroups.ByHostId(arriving.Id) != null));
+                NetPeerRegistry.ApplyRoster(full);
+                NetGroups.Apply(NetCmd.DecGroups(named), accepted);
+                check("Group ordering: the reliable definition after the roster still establishes the correct squad",
+                    accepted.Count == 1 && accepted[0].Owner == joining && accepted[0].Name == arriving.Name,
+                    "accepted=" + accepted.Count);
+            }
+            finally { NetPeerRegistry.ApplyRoster(savedPeers); }
 
             var host = new Group { Id = "audit-enemy-host", Type = "inf_human" };
             host.Add("host-enemy-1").Health.SetHp(30f); host.Add("host-enemy-2"); squads.StubSquads.Add(host);
@@ -316,9 +370,14 @@ internal static class FullAuditEntityLifecycleRegressionTests
             var failedRetirement = new Group { Id = "audit-failed-retirement", FailRetirementOnce = true };
             Person retiring = failedRetirement.Add("audit-retiring-person");
             NetGroups.Register(failedRetirement.Id, failedRetirement);
-            NetGroups.Apply(new List<GroupState> { new GroupState { Id = failedRetirement.Id, Members = 0 } });
+            NetGroups.Apply(new List<GroupState> { new GroupState { Id = failedRetirement.Id, Members = 0,
+                FastWatermark = 20U } });
             bool retainedForRetry = ReferenceEquals(NetGroups.ByHostId(failedRetirement.Id), failedRetirement)
                 && retiring.Health.Hp == 100f;
+            NetGroups.Apply(new List<GroupState> { new GroupState { Id = failedRetirement.Id, Members = 1,
+                FastSequence = 20U } }, accepted);
+            check("Group ordering: a delayed fast frame cannot cancel a pending reliable retirement",
+                accepted.Count == 0, "accepted=" + accepted.Count);
             NetGroups.ApplyPending();
             check("Entity retirement recovery: a native failure keeps the body pending until retirement actually succeeds",
                 retainedForRetry && retiring.Deaths == 1 && failedRetirement.People.Count == 0

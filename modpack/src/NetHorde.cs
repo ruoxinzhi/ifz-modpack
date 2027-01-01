@@ -436,7 +436,7 @@ namespace IFZ.ModPack
         public static int ApplyPhysicalGroupsWithOrder(byte[] payload, uint fastSequence,
             ulong fastTimestamp, uint fastWatermark)
         {
-            List<GroupState> states = NetCmd.DecGroups(payload);
+            List<GroupState> states = NetCmd.DecGroups(payload, fastSequence != 0U);
             if (fastSequence != 0U)
             {
                 for (int i = 0; i < states.Count; i++)

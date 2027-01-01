@@ -88,6 +88,7 @@ namespace IFZ.ModPack
         private static MethodInfo _setDay;
         private static MethodInfo _setHour;
         private static PropertyInfo _day;
+        private static PropertyInfo _hour;
         private static PropertyInfo _hourInt;
         private static PropertyInfo _speed;
         private static Type _changerType;
@@ -96,6 +97,7 @@ namespace IFZ.ModPack
 
         private static bool _bound;
         private static bool _following;
+        private static bool _trackingRunningDay;
         private static string _why = "not bound";
         private static int _corrections;
 
@@ -110,6 +112,7 @@ namespace IFZ.ModPack
 
         public static bool Bind()
         {
+            _trackingRunningDay = false;
             _why = "";
             try
             {
@@ -118,6 +121,7 @@ namespace IFZ.ModPack
                 _setDay = _timeType.GetMethod("SetDay", BindingFlags.Public | BindingFlags.Instance);
                 _setHour = _timeType.GetMethod("SetHour", BindingFlags.Public | BindingFlags.Instance);
                 _day = _timeType.GetProperty("Day", BindingFlags.Public | BindingFlags.Static);
+                _hour = _timeType.GetProperty("Hour", BindingFlags.Public | BindingFlags.Static);
                 _hourInt = _timeType.GetProperty("HourInt", BindingFlags.Public | BindingFlags.Static);
                 _speed = _timeType.GetProperty("SpeedMultiplier", BindingFlags.Public | BindingFlags.Static);
                 _timeInstance = GameBridge.Resolve("Controllers.Time.TimeController");
@@ -155,6 +159,7 @@ namespace IFZ.ModPack
         {
             _bound = false;
             _following = false;
+            _trackingRunningDay = false;
             _timeInstance = _changerInstance = null;
             _corrections = 0;
             _why = "unbound";
@@ -163,6 +168,7 @@ namespace IFZ.ModPack
         /// <summary>The host's reading for this second, straight off the wire.</summary>
         public static void Follow(int day, int hour, float speed)
         {
+            if (day != HostDay || hour < HostHour || speed <= 0f) _trackingRunningDay = false;
             HostDay = day;
             HostHour = hour;
             HostSpeed = speed;
@@ -181,11 +187,22 @@ namespace IFZ.ModPack
             {
                 ApplySpeed(HostSpeed);
                 int localDay = Read(_day);
-                int localHour = Read(_hourInt);
-                if (!ShouldCorrect(localDay, localHour, HostDay, HostHour)) return;
-                _setDay.Invoke(_timeInstance, new object[] { HostDay });
-                _setHour.Invoke(_timeInstance, new object[] { HostHour });
-                _corrections++;
+                // SetHour changes Hour immediately, but HourInt lags until CustomUpdate.
+                // Baseline completion and the regular guest tick can both Apply before then.
+                int localHour = _hour == null ? Read(_hourInt) : (int)Convert.ToSingle(_hour.GetValue(null, null));
+                // While already following a running day, the guest can cross midnight
+                // before the next host sample. Replaying yesterday would fire native
+                // day changes twice more. The native clock can briefly show 24:00.
+                if (_trackingRunningDay && localDay == HostDay + 1 && localHour >= 0
+                    && HostHour <= 24 && 24 - HostHour + localHour < HourTolerance) return;
+                if (ShouldCorrect(localDay, localHour, HostDay, HostHour))
+                {
+                    // Native SetDay raises OnDayChanged even when the date is unchanged.
+                    if (localDay != HostDay) _setDay.Invoke(_timeInstance, new object[] { HostDay });
+                    _setHour.Invoke(_timeInstance, new object[] { HostHour });
+                    _corrections++;
+                }
+                _trackingRunningDay = HostSpeed > 0f;
             }
             catch (Exception e)
             {

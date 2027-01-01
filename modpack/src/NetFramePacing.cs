@@ -9,9 +9,10 @@ namespace IFZ.ModPack
     {
         private const int OriginalFps = 30, UpdateHz = 120, RenderInterval = UpdateHz / OriginalFps;
         private const double WindowSeconds = 2.5, MinimumHz = UpdateHz * 0.95;
+        private const float LongUpdateSeconds = 2f / OriginalFps;
         private const string Off = "未开启";
         private static int _lastFrame, _samples;
-        private static double _seconds;
+        private static double _seconds, _sinceLongUpdate;
         private static bool _targetReleased;
 
         internal static bool Enabled { get; private set; }
@@ -57,6 +58,7 @@ namespace IFZ.ModPack
                 _targetReleased = false;
                 _samples = 0;
                 _seconds = 0;
+                _sinceLongUpdate = double.PositiveInfinity;
                 // Take ownership before either setter, so even a partial write can roll back.
                 Enabled = true;
                 Application.targetFrameRate = UpdateHz;
@@ -88,6 +90,14 @@ namespace IFZ.ModPack
                 _lastFrame = frame;
                 float delta = Time.unscaledDeltaTime;
                 if (delta <= 0 || float.IsNaN(delta)) return;
+                // A good mean can hide repeated gaps spanning two target picture periods.
+                // Keep the gap history across adjacent sampling windows.
+                _sinceLongUpdate += delta;
+                if (delta >= LongUpdateSeconds)
+                {
+                    if (_sinceLongUpdate <= WindowSeconds) { Stop("多次出现长帧，已关闭"); return; }
+                    _sinceLongUpdate = 0;
+                }
                 _samples++;
                 _seconds += delta;
                 if (_seconds < WindowSeconds) return;

@@ -515,7 +515,13 @@ namespace IFZ.ModPack
 
         public static List<GroupState> DecGroups(byte[] payload)
         {
+            return DecGroups(payload, false);
+        }
+
+        internal static List<GroupState> DecGroups(byte[] payload, bool fast)
+        {
             var list = new List<GroupState>();
+            HashSet<GroupState> unresolved = null;
             NetReader r = new NetReader(payload);
             int count = r.U16();
             for (int i = 0; i < count; i++)
@@ -527,9 +533,17 @@ namespace IFZ.ModPack
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
                     Members = r.U16(),
-                    Handle = r.I32(),
-                    Owner = NetPeerRegistry.OwnerAtSlot(r.Var())
+                    Handle = r.I32()
                 };
+                uint slot = r.Var();
+                group.Owner = NetPeerRegistry.OwnerAtSlot(slot);
+                // A fast projection can overtake the reliable roster and first
+                // definition. Only slot zero denotes an actual unowned group.
+                if (fast && slot != 0 && group.Owner == null)
+                {
+                    if (unresolved == null) unresolved = new HashSet<GroupState>();
+                    unresolved.Add(group);
+                }
                 int people = r.U16();
                 if (people > 4096 || people > group.Members) throw new InvalidOperationException("invalid group membership");
                 group.CharacterIds = new string[people];
@@ -549,12 +563,14 @@ namespace IFZ.ModPack
                     string id = r.Text(), name = r.Text();
                     GroupState group;
                     if (!indexed.TryGetValue(id, out group) || !seen.Add(id)
-                        || string.IsNullOrEmpty(group.Owner) || !NetGroups.ValidName(name))
+                        || (string.IsNullOrEmpty(group.Owner) && (unresolved == null || !unresolved.Contains(group)))
+                        || !NetGroups.ValidName(name))
                         throw new InvalidOperationException("invalid squad name");
                     group.Name = name;
                 }
                 if (r.HasMore()) throw new InvalidOperationException("unexpected squad name data");
             }
+            if (unresolved != null) list.RemoveAll(unresolved.Contains);
             return list;
         }
 
