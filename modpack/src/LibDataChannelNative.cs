@@ -809,8 +809,22 @@ namespace IFZ.ModPack
 
         public event Action<byte[], int> Message;
         public event Action<string> ClosedEvent;
-        // Valid only during the synchronous Message callback on the polling thread.
-        internal long MessageReceivedAt { get; private set; }
+        // The invocation snapshot, not the current subscription list, determines
+        // who can still touch these bytes during synchronous dispatch.
+        private struct Delivery
+        {
+            public Event Packet;
+            public Action<byte[], int> Handler;
+        }
+        private Delivery _delivery;
+        internal bool CanTransferMessage(byte[] bytes, Action<byte[], int> receiver, out long receivedAt)
+        {
+            Delivery current = _delivery;
+            receivedAt = 0;
+            if (current.Packet == null || !ReferenceEquals(current.Packet.Bytes, bytes)) return false;
+            receivedAt = current.Packet.ReceivedAt;
+            return ReferenceEquals(current.Handler, receiver);
+        }
         internal bool Faulted { get; private set; }
 
         internal LibDataChannelDataChannel(int id)
@@ -962,10 +976,10 @@ namespace IFZ.ModPack
                     Action<byte[], int> handler = Message;
                     if (handler != null)
                     {
-                        long previous = MessageReceivedAt;
-                        MessageReceivedAt = value.ReceivedAt;
+                        Delivery previous = _delivery;
+                        _delivery = new Delivery { Packet = value, Handler = handler };
                         try { handler(value.Bytes, value.Count); }
-                        finally { MessageReceivedAt = previous; }
+                        finally { _delivery = previous; }
                     }
                 }
                 else

@@ -94,6 +94,8 @@ namespace IFZ.ModPack
 
         private readonly IWebRtcDataChannel _channel;
         private volatile IWebRtcDataChannel _fastChannel;
+        private readonly Action<byte[], int> _receiveReliable;
+        private readonly Action<byte[], int> _receiveFast;
         private readonly ulong _epoch;
         private readonly int _chunkPayloadBytes;
         private int _fastChunkPayloadBytes;
@@ -163,7 +165,9 @@ namespace IFZ.ModPack
                 _closed = true;
                 _dropNotified = true;
             }
-            _channel.Message += OnChannelMessage;
+            _receiveReliable = OnChannelMessage;
+            _receiveFast = OnFastChannelMessage;
+            _channel.Message += _receiveReliable;
             _channel.ClosedEvent += OnChannelClosed;
             if (fastChannel != null) AttachFast(fastChannel);
         }
@@ -206,7 +210,7 @@ namespace IFZ.ModPack
                 _fastChunkPayloadBytes = Math.Min(MaxFastMessageBytes, max) - FastChunkHeader;
                 _fastSendPacket = _fastChunkPayloadBytes > 0
                     ? new byte[FastChunkHeader + _fastChunkPayloadBytes] : null;
-                fastChannel.Message += OnFastChannelMessage;
+                fastChannel.Message += _receiveFast;
                 fastChannel.ClosedEvent += OnFastChannelClosed;
             }
         }
@@ -668,11 +672,16 @@ namespace IFZ.ModPack
                     if (!fast) MarkClosedLocked("WebRTC receive queue limit exceeded", true);
                     return;
                 }
-                byte[] copy = new byte[count];
-                Buffer.BlockCopy(bytes, 0, copy, 0, count);
                 var native = (fast ? _fastChannel : _channel) as LibDataChannelDataChannel;
-                long receivedAt = native == null ? 0 : native.MessageReceivedAt;
-                _incoming.Enqueue(new Incoming { Bytes = copy, Count = count, Fast = fast,
+                long receivedAt = 0;
+                byte[] owned = bytes;
+                if (native == null || !native.CanTransferMessage(bytes, fast ? _receiveFast : _receiveReliable, out receivedAt)
+                    || bytes.Length != count)
+                {
+                    owned = new byte[count];
+                    Buffer.BlockCopy(bytes, 0, owned, 0, count);
+                }
+                _incoming.Enqueue(new Incoming { Bytes = owned, Count = count, Fast = fast,
                     ReceivedAt = receivedAt != 0 ? receivedAt : Stopwatch.GetTimestamp() });
                 _pendingIncomingBytes += count;
             }
@@ -703,7 +712,7 @@ namespace IFZ.ModPack
             }
             if (fast != null)
             {
-                try { fast.Message -= OnFastChannelMessage; } catch (Exception) { }
+                try { fast.Message -= _receiveFast; } catch (Exception) { }
                 try { fast.ClosedEvent -= OnFastChannelClosed; } catch (Exception) { }
                 try { fast.Dispose(); } catch (Exception) { }
             }
@@ -1219,11 +1228,11 @@ namespace IFZ.ModPack
             }
             IWebRtcDataChannel fast = _fastChannel;
             _fastChannel = null;
-            try { _channel.Message -= OnChannelMessage; } catch (Exception) { }
+            try { _channel.Message -= _receiveReliable; } catch (Exception) { }
             try { _channel.ClosedEvent -= OnChannelClosed; } catch (Exception) { }
             if (fast != null)
             {
-                try { fast.Message -= OnFastChannelMessage; } catch (Exception) { }
+                try { fast.Message -= _receiveFast; } catch (Exception) { }
                 try { fast.ClosedEvent -= OnFastChannelClosed; } catch (Exception) { }
             }
             lock (_nativeGate)

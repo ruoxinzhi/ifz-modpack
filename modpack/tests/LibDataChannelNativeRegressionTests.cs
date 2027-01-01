@@ -19,8 +19,62 @@ internal static class LibDataChannelNativeRegressionTests
         {
             NativeFailureRejectsPendingInput(check);
             NativeCallbackTiming(check);
+            NativePacketOwnership(check);
         }
         NativeLoopbackCarriesGameFrame(check);
+    }
+
+    private static void NativePacketOwnership(Action<string, bool, string> check)
+    {
+        const int size = 4096, packets = 64;
+        using (var peer = new LibDataChannelPeer(new List<string>()))
+        using (var channel = peer.CreateDataChannel("ifz-game"))
+        using (var link = new WebRtcDataChannelLink(channel, "host", 0x87UL))
+        {
+            byte[] body = new byte[size + 1];
+            body[0] = NetMsg.Command;
+            byte[] packet = WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, 0x87UL, body);
+            var bytes = GCHandle.Alloc(packet, GCHandleType.Pinned);
+            var target = GCHandle.Alloc(channel);
+            try
+            {
+                var onMessage = typeof(LibDataChannelDataChannel).GetMethod("OnMessage",
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                var args = new object[] { 0, bytes.AddrOfPinnedObject(), packet.Length, GCHandle.ToIntPtr(target) };
+                long start = Stopwatch.GetTimestamp();
+                for (int i = 1; i <= packets; i++)
+                {
+                    packet[packet.Length - 1] = (byte)i;
+                    onMessage.Invoke(null, args);
+                }
+                long end = Stopwatch.GetTimestamp();
+                packet[packet.Length - 1] = 0;
+                // The native callback has already copied the transient pointer.
+                // Measure the polling thread from native queue to decoded inbox.
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                link.PumpIncoming();
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                NetMessage msg;
+                bool intact = true;
+                for (int i = 1; i <= packets; i++)
+                    intact &= link.TryReceive(out msg) && msg.Type == NetMsg.Command && msg.Payload.Length == size
+                        && msg.Payload[size - 1] == i && start <= msg.ReceivedAt && msg.ReceivedAt <= end;
+                check("WebRTC native: exclusive delivery copies only the decoded payload on the polling thread",
+                    intact && !link.HasPendingMessages && allocated < packets * (size + 512),
+                    "intact=" + intact + " allocated=" + allocated + " for " + packets + " packets");
+
+                int observed = 0;
+                channel.Message += (data, count) => { observed++; Array.Clear(data, 0, count); };
+                packet[packet.Length - 1] = 93;
+                onMessage.Invoke(null, args);
+                link.PumpIncoming();
+                check("WebRTC native: another listener cannot overwrite a queued packet",
+                    observed == 1 && link.TryReceive(out msg) && msg.Type == NetMsg.Command
+                        && msg.Payload.Length == size && msg.Payload[size - 1] == 93,
+                    "observed=" + observed + " error=" + link.LastError);
+            }
+            finally { bytes.Free(); target.Free(); }
+        }
     }
 
     private static void NativeCallbackTiming(Action<string, bool, string> check)
