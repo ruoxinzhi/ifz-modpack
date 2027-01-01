@@ -787,6 +787,20 @@ namespace IFZ.ModPack
             Assembly asm;
             if (!_assemblies.TryGetValue(frameId, out asm))
             {
+                // The pump reuses its read buffer. A complete frame needs one
+                // owned payload, no fragment slots or intermediate slice.
+                if (count == 1)
+                {
+                    int bytes = size - ChunkHeader;
+                    if (_queuedMessages >= MaxQueuedMessages || bytes > MaxBufferedBytes - _bufferedBytes)
+                    { MarkClosed("steam receive queue limit exceeded", true); return; }
+                    var payload = bytes == 1 ? Array.Empty<byte>() : new byte[bytes - 1];
+                    if (payload.Length > 0) Buffer.BlockCopy(buffer, ChunkHeader + 1, payload, 0, payload.Length);
+                    unchecked { _receiveRevision++; }
+                    _bufferedBytes += bytes;
+                    EnqueueReceived(buffer[ChunkHeader], payload);
+                    return;
+                }
                 // Any chunk may arrive first: a relay is allowed to reorder. The frame's
                 // type byte lives in chunk 0, so completion waits for it.
                 if (_assemblies.Count >= MaxAssemblies) return;
@@ -865,12 +879,17 @@ namespace IFZ.ModPack
                 _bufferedBytes -= asm.Total;
                 return;
             }
+            EnqueueReceived(type, body);
+        }
+
+        private void EnqueueReceived(byte type, byte[] body)
+        {
             var message = new NetMessage(type, body);
             if (type == NetMsg.Command || type == NetMsg.CmdResult || type == NetMsg.Clock || type == NetMsg.Pong)
                 message.ReceivedAt = Stopwatch.GetTimestamp();
             _inbox.Enqueue(message);
             _queuedMessages++;
-            _queuedMessageBytes += asm.Total;
+            _queuedMessageBytes += body.Length + 1;
         }
 
         private void RemoveAssembly(uint frameId, Assembly assembly, bool transferToInbox = false)

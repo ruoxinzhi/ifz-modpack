@@ -58,7 +58,6 @@ namespace IFZ.ModPack
         private int _incomingLeft;
         private const float PingInterval = 1f;
         private const float ReassemblyTimeout = 15f;
-        private const float FastReassemblyTimeout = 0.25f;
         private const int CloseFlushTimeoutMs = 1000;
         private const int CloseDeliveryGraceMs = 150;
         private const int CloseFlushPollMs = 20;
@@ -91,10 +90,6 @@ namespace IFZ.ModPack
             public byte[][] Chunks;
             public float Idle;
             public bool Progressed;
-            public bool Fast;
-            public uint Sequence;
-            public ulong Timestamp;
-            public long FirstAt;
         }
 
         private readonly IWebRtcDataChannel _channel;
@@ -371,11 +366,6 @@ namespace IFZ.ModPack
             }
             FlushDropNotification();
             return accepted;
-        }
-
-        private static ushort AssemblyKey(byte streamId, bool fast)
-        {
-            return (ushort)((fast ? 0x100 : 0) | streamId);
         }
 
         private byte NextStreamIdLocked(bool fast)
@@ -709,21 +699,7 @@ namespace IFZ.ModPack
                 _fastChannel = null;
                 _fastSendPacket = null;
                 _fastChunkPayloadBytes = 0;
-                while (_fastOutgoing.Count > 0)
-                {
-                    Outgoing frame = _fastOutgoing.Dequeue();
-                    _queuedSendBytes -= frame.FrameBytes;
-                }
-                foreach (KeyValuePair<ushort, Assembly> entry in _assemblies)
-                {
-                    if (entry.Value == null || !entry.Value.Fast) continue;
-                    _assemblyBytes -= entry.Value.Bytes;
-                    _bufferedBytes -= entry.Value.Bytes;
-                }
-                var expired = new List<ushort>();
-                foreach (KeyValuePair<ushort, Assembly> entry in _assemblies)
-                    if (entry.Value != null && entry.Value.Fast) expired.Add(entry.Key);
-                for (int i = 0; i < expired.Count; i++) _assemblies.Remove(expired[i]);
+                DropFastOutgoingLocked();
             }
             if (fast != null)
             {
@@ -874,179 +850,112 @@ namespace IFZ.ModPack
                 MarkClosed("WebRTC chunk size is invalid", true);
                 return false;
             }
-            ushort assemblyKey = AssemblyKey(streamId, fast);
-
-            bool result = true;
+            bool result;
             lock (_gate)
             {
                 if (_closed && !_draining) result = false;
+                else if (count == 1)
+                {
+                    // Fast packets always fit in one chunk and have their own ID
+                    // space. A reliable ID cannot replace an unfinished stream.
+                    if (!fast && _assemblies.ContainsKey(streamId))
+                        result = RejectChunkLocked("WebRTC chunk count changed for an active frame");
+                    else
+                    {
+                        var payload = take == 1 ? Array.Empty<byte>() : new byte[take - 1];
+                        if (payload.Length != 0) Buffer.BlockCopy(packet, header + 1, payload, 0, payload.Length);
+                        unchecked { _receiveRevision++; }
+                        result = DeliverLocked(packet[header], payload, receivedAt, sequence, timestamp);
+                    }
+                }
                 else
-                {
-                Assembly assembly;
-                if (!_assemblies.TryGetValue(assemblyKey, out assembly))
-                {
-                    if (_assemblies.Count >= MaxAssemblies)
-                    {
-                        if (!fast)
-                        {
-                            MarkClosedLocked("WebRTC reassembly count limit exceeded", true);
-                            result = false;
-                            assembly = null;
-                        }
-                        else if (!EvictOldestFastAssemblyLocked())
-                        {
-                            result = false;
-                            assembly = null;
-                        }
-                        else
-                        {
-                            assembly = new Assembly
-                            {
-                                Count = count, Chunks = new byte[count][], Fast = true,
-                                Sequence = sequence, Timestamp = timestamp, FirstAt = Stopwatch.GetTimestamp()
-                            };
-                            _assemblies.Add(assemblyKey, assembly);
-                        }
-                    }
-                    else
-                    {
-                        assembly = new Assembly
-                        {
-                            Count = count, Chunks = new byte[count][], Fast = fast,
-                            Sequence = sequence, Timestamp = timestamp, FirstAt = Stopwatch.GetTimestamp()
-                        };
-                        _assemblies.Add(assemblyKey, assembly);
-                    }
-                }
-                else if (assembly.Count != count || assembly.Fast != fast
-                    || assembly.Sequence != sequence || assembly.Timestamp != timestamp)
-                {
-                    if (fast)
-                    {
-                        RemoveAssemblyLocked(assemblyKey, assembly);
-                        result = false;
-                        assembly = null;
-                    }
-                    else
-                    {
-                        MarkClosedLocked("WebRTC chunk count changed for an active frame", true);
-                        result = false;
-                        assembly = null;
-                    }
-                }
-                if (result && assembly.Chunks[index] != null) result = true;
-                else if (result && (take > MaxFrameBytes - assembly.Bytes
-                    || take > MaxBufferedBytes - _assemblyBytes))
-                {
-                    if (fast) RemoveAssemblyLocked(assemblyKey, assembly);
-                    else MarkClosedLocked("WebRTC reassembly byte limit exceeded", true);
-                    result = false;
-                }
-                else if (result)
-                {
-                    byte[] slice = new byte[take];
-                    Buffer.BlockCopy(packet, header, slice, 0, take);
-                    assembly.Chunks[index] = slice;
-                    assembly.Bytes += take;
-                    assembly.Have++;
-                    assembly.Idle = 0f;
-                    assembly.Progressed = true;
-                    _assemblyBytes += take;
-                    _bufferedBytes += take;
-                    unchecked { _receiveRevision++; }
-                    if (assembly.Have < assembly.Count) result = true;
-                    else if (assembly.Chunks[0] == null || assembly.Bytes < 1
-                        || assembly.Bytes > MaxFrameBytes)
-                    {
-                        if (fast) RemoveAssemblyLocked(assemblyKey, assembly);
-                        else MarkClosedLocked("WebRTC completed frame is invalid", true);
-                        result = false;
-                    }
-                    else if (_queuedMessages >= MaxQueuedMessages
-                        || assembly.Bytes > MaxQueuedMessageBytes - _queuedMessageBytes)
-                    {
-                        if (fast) RemoveAssemblyLocked(assemblyKey, assembly);
-                        else MarkClosedLocked("WebRTC receive queue limit exceeded", true);
-                        result = false;
-                    }
-                    else
-                    {
-                        byte type = assembly.Chunks[0][0];
-                        byte[] payload = new byte[assembly.Bytes - 1];
-                        int at = 0;
-                        for (int i = 0; i < assembly.Chunks.Length; i++)
-                        {
-                            byte[] part = assembly.Chunks[i];
-                            if (part == null)
-                            {
-                                if (fast) RemoveAssemblyLocked(assemblyKey, assembly);
-                                else MarkClosedLocked("WebRTC reassembly is incomplete", true);
-                                result = false;
-                                break;
-                            }
-                            int skip = i == 0 ? 1 : 0;
-                            int copy = part.Length - skip;
-                            if (copy > 0) Buffer.BlockCopy(part, skip, payload, at, copy);
-                            at += copy;
-                        }
-                        if (result)
-                        {
-                            _assemblies.Remove(assemblyKey);
-                            _assemblyBytes -= assembly.Bytes;
-                            NetMessage message = new NetMessage(type, payload);
-                            if (type == NetMsg.Command || type == NetMsg.CmdResult || type == NetMsg.Clock || type == NetMsg.Pong)
-                                message.ReceivedAt = receivedAt;
-                            bool deliver = true;
-                            if (assembly.Fast)
-                            {
-                                if (type == NetMsg.FastBarrierGroups
-                                    || type == NetMsg.FastBarrierUnits)
-                                {
-                                    _bufferedBytes -= assembly.Bytes;
-                                    deliver = false;
-                                }
-                                else
-                                {
-                                    message.FastSequence = assembly.Sequence;
-                                    message.FastTimestamp = assembly.Timestamp;
-                                }
-                            }
-                            else if (type == NetMsg.FastBarrierGroups || type == NetMsg.FastBarrierUnits)
-                            {
-                                if (payload.Length != 4)
-                                {
-                                    MarkClosedLocked("WebRTC fast barrier is malformed", true);
-                                    result = false;
-                                    deliver = false;
-                                }
-                                else
-                                {
-                                    uint watermark = unchecked((uint)new NetReader(payload).I32());
-                                    if (type == NetMsg.FastBarrierGroups) _groupsFastWatermark = watermark;
-                                    else _unitsFastWatermark = watermark;
-                                    _bufferedBytes -= assembly.Bytes;
-                                    deliver = false;
-                                }
-                            }
-                            else if (type == NetMsg.Groups || type == NetMsg.Units)
-                            {
-                                message.FastWatermark = type == NetMsg.Groups
-                                    ? _groupsFastWatermark : _unitsFastWatermark;
-                            }
-                            if (deliver)
-                            {
-                                _inbox.Enqueue(message);
-                                _queuedMessages++;
-                                _queuedMessageBytes += assembly.Bytes;
-                            }
-                        }
-                    }
-                }
-
-                }
+                    result = AddFragmentLocked(streamId, index, count, packet, take, receivedAt);
             }
             FlushDropNotification();
             return result;
+        }
+
+        private bool RejectChunkLocked(string reason)
+        {
+            MarkClosedLocked(reason, true);
+            return false;
+        }
+
+        private bool AddFragmentLocked(byte streamId, int index, int count, byte[] packet, int take, long receivedAt)
+        {
+            Assembly assembly;
+            if (!_assemblies.TryGetValue(streamId, out assembly))
+            {
+                if (_assemblies.Count >= MaxAssemblies)
+                    return RejectChunkLocked("WebRTC reassembly count limit exceeded");
+                assembly = new Assembly { Count = count, Chunks = new byte[count][] };
+                _assemblies.Add(streamId, assembly);
+            }
+            else if (assembly.Count != count)
+                return RejectChunkLocked("WebRTC chunk count changed for an active frame");
+            if (assembly.Chunks[index] != null) return true;
+            if (take > MaxFrameBytes - assembly.Bytes || take > MaxBufferedBytes - _assemblyBytes)
+                return RejectChunkLocked("WebRTC reassembly byte limit exceeded");
+
+            // EnqueueIncoming already owns an exact-length copy. Keep that packet
+            // until completion instead of copying every fragment a second time.
+            assembly.Chunks[index] = packet;
+            assembly.Bytes += take;
+            assembly.Have++;
+            assembly.Idle = 0f;
+            assembly.Progressed = true;
+            _assemblyBytes += take;
+            _bufferedBytes += take;
+            unchecked { _receiveRevision++; }
+            if (assembly.Have < count) return true;
+
+            // Each unique index contributed exactly once, including the type
+            // byte at the start of fragment zero. Headers are not payload.
+            var payload = new byte[assembly.Bytes - 1];
+            int at = 0;
+            for (int i = 0; i < count; i++)
+            {
+                byte[] part = assembly.Chunks[i];
+                int offset = i == 0 ? ChunkHeader + 1 : ChunkHeader;
+                int copy = part.Length - offset;
+                Buffer.BlockCopy(part, offset, payload, at, copy);
+                at += copy;
+            }
+            _assemblies.Remove(streamId);
+            _assemblyBytes -= assembly.Bytes;
+            _bufferedBytes -= assembly.Bytes;
+            return DeliverLocked(assembly.Chunks[0][ChunkHeader], payload, receivedAt, 0, 0);
+        }
+
+        private bool DeliverLocked(byte type, byte[] payload, long receivedAt, uint sequence, ulong timestamp)
+        {
+            int bytes = payload.Length + 1;
+            if (_queuedMessages >= MaxQueuedMessages || bytes > MaxQueuedMessageBytes - _queuedMessageBytes)
+                return sequence != 0 || RejectChunkLocked("WebRTC receive queue limit exceeded");
+            if (type == NetMsg.FastBarrierGroups || type == NetMsg.FastBarrierUnits)
+            {
+                if (sequence != 0) return true;
+                if (payload.Length != 4) return RejectChunkLocked("WebRTC fast barrier is malformed");
+                uint watermark = unchecked((uint)new NetReader(payload).I32());
+                if (type == NetMsg.FastBarrierGroups) _groupsFastWatermark = watermark;
+                else _unitsFastWatermark = watermark;
+                return true;
+            }
+            var message = new NetMessage(type, payload);
+            if (type == NetMsg.Command || type == NetMsg.CmdResult || type == NetMsg.Clock || type == NetMsg.Pong)
+                message.ReceivedAt = receivedAt;
+            if (sequence != 0)
+            {
+                message.FastSequence = sequence;
+                message.FastTimestamp = timestamp;
+            }
+            else if (type == NetMsg.Groups || type == NetMsg.Units)
+                message.FastWatermark = type == NetMsg.Groups ? _groupsFastWatermark : _unitsFastWatermark;
+            _inbox.Enqueue(message);
+            _queuedMessages++;
+            _queuedMessageBytes += bytes;
+            _bufferedBytes += bytes;
+            return true;
         }
 
         private void FlushDropNotification()
@@ -1070,18 +979,9 @@ namespace IFZ.ModPack
             lock (_gate)
             {
                 if (_assemblies.Count == 0) return;
-                long now = Stopwatch.GetTimestamp();
                 foreach (KeyValuePair<ushort, Assembly> entry in _assemblies)
                 {
                     Assembly assembly = entry.Value;
-                    if (assembly.Fast)
-                    {
-                        if (now - assembly.FirstAt
-                            < (long)(FastReassemblyTimeout * (double)Stopwatch.Frequency)) continue;
-                        if (expired == null) expired = new List<ushort>();
-                        expired.Add(entry.Key);
-                        continue;
-                    }
                     if (assembly.Progressed) { assembly.Progressed = false; continue; }
                     assembly.Idle += unscaledDt;
                     if (assembly.Idle < ReassemblyTimeout) continue;
@@ -1098,36 +998,6 @@ namespace IFZ.ModPack
                     _bufferedBytes -= assembly.Bytes;
                 }
             }
-        }
-
-        private void RemoveAssemblyLocked(ushort assemblyKey, Assembly assembly)
-        {
-            if (assembly == null) return;
-            Assembly current;
-            if (!_assemblies.TryGetValue(assemblyKey, out current)
-                || !ReferenceEquals(current, assembly)) return;
-            _assemblies.Remove(assemblyKey);
-            _assemblyBytes -= assembly.Bytes;
-            _bufferedBytes -= assembly.Bytes;
-        }
-
-        private bool EvictOldestFastAssemblyLocked()
-        {
-            ushort oldestId = 0;
-            Assembly oldest = null;
-            foreach (KeyValuePair<ushort, Assembly> entry in _assemblies)
-            {
-                Assembly candidate = entry.Value;
-                if (candidate == null || !candidate.Fast) continue;
-                if (oldest == null || candidate.FirstAt < oldest.FirstAt)
-                {
-                    oldest = candidate;
-                    oldestId = entry.Key;
-                }
-            }
-            if (oldest == null) return false;
-            RemoveAssemblyLocked(oldestId, oldest);
-            return true;
         }
 
         bool INetOrderedInbox.TryPeek(out NetMessage message) { return _inbox.TryPeek(out message); }

@@ -72,6 +72,7 @@ internal static class WebRtcDataChannelRegressionTests
     public static void Run(Action<string, bool, string> check)
     {
         FastChannelContract(check);
+        SingleChunkBurst(check);
         FastChannelSeparatesTraffic(check);
         FastFailuresStayNonBlocking(check);
         ReliableBarrierFencesDelayedFastState(check);
@@ -99,6 +100,47 @@ internal static class WebRtcDataChannelRegressionTests
         IndependentFrameHitches(check);
         LateOrderDispatch(check);
         LateOrderDuringWorldTransfer(check);
+    }
+
+    private static void SingleChunkBurst(Action<string, bool, string> check)
+    {
+        const int size = 4096, n = 32;
+        var reliable = new FakeChannel { MaxMessageSize = 8192 };
+        var fast = new FakeChannel { MaxMessageSize = 8192 };
+        using (var link = new WebRtcDataChannelLink(reliable, fast, "host", 42))
+        {
+            for (byte i = 1; i <= n; i++)
+            {
+                var body = new byte[size];
+                body[0] = body[size - 1] = i;
+                link.Send(new NetMessage(NetMsg.Snapshot, body));
+                link.Send(new NetMessage(NetMsg.Units, body) { PreferFast = true });
+            }
+            link.Tick(0); link.Tick(0);
+            for (int i = 0; i < n; i++)
+            {
+                reliable.Push(reliable.Sent[i]); fast.Push(fast.Sent[i]);
+                Array.Clear(reliable.Sent[i], 0, reliable.Sent[i].Length);
+                Array.Clear(fast.Sent[i], 0, fast.Sent[i].Length);
+            }
+            // Measure only decoding, after the callbacks release their buffers.
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            link.PumpIncoming();
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            bool intact = link.Connected;
+            for (int i = 0; i < 2 * n; i++)
+            {
+                NetMessage msg;
+                int id = 1 + i / 2;
+                intact &= link.TryReceive(out msg) && msg.Payload.Length == size
+                    && msg.Payload[0] == id && msg.Payload[size - 1] == id
+                    && (i % 2 == 0 ? msg.Type == NetMsg.Snapshot && msg.FastSequence == 0
+                        : msg.Type == NetMsg.Units && msg.FastSequence == id && msg.FastTimestamp > 0);
+            }
+            check("WebRTC receive: single chunks keep order and sequence without a second decode copy",
+                intact && !link.HasPendingMessages && bytes < 2 * n * (size + 512),
+                "intact=" + intact + " allocated=" + bytes + " for " + (2 * n) + " packets");
+        }
     }
 
     // Simulated milliseconds, independent of test-machine speed. Each player

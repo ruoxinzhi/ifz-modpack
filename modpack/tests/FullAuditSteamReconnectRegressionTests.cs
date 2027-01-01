@@ -72,6 +72,7 @@ internal static class FullAuditSteamReconnectRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        CompletePackets(check);
         bool running = Steamworks.SteamAPI.Running; var sender = Steamworks.SteamNetworking.SendPacket;
         var accept = SteamP2P.AcceptIncoming; var peers = NetPeerRegistry.Snapshot();
         var bridge = new Dictionary<FieldInfo, object>();
@@ -337,6 +338,34 @@ internal static class FullAuditSteamReconnectRegressionTests
         check("Identity feedback: a rejected proof names identity verification instead of the address",
             invalid.Contains("身份") && invalid.Contains("验证"), invalid);
         LocalIdentityRecovery(check);
+    }
+
+    private static void CompletePackets(Action<string, bool, string> check)
+    {
+        const int n = 64, size = 4096, header = SteamLink.ChunkHeader;
+        using (var link = new SteamLink(76561198000002001UL, false, 42))
+        {
+            link.RelinquishNativeSession();
+            byte[] packet = new byte[header + 1 + size];
+            packet[7] = 1; packet[15] = 42; packet[header] = NetMsg.Snapshot;
+            link.Consume(packet, packet.Length);
+            NetMessage msg;
+            link.TryReceive(out msg);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (byte i = 1; i <= n; i++)
+            {
+                packet[3] = packet[header + 1] = packet[header + size] = i;
+                link.Consume(packet, packet.Length);
+            }
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            bool intact = link.BufferedBytes == n * (size + 1);
+            for (int i = 1; i <= n; i++)
+                intact &= link.TryReceive(out msg) && msg.Type == NetMsg.Snapshot && msg.Payload.Length == size
+                    && msg.Payload[0] == i && msg.Payload[size - 1] == i;
+            check("Steam receive: complete packets own their bytes without a second payload copy",
+                intact && link.BufferedBytes == 0 && link.Connected && bytes < n * (size + 512),
+                "intact=" + intact + " allocated=" + bytes + " for " + n + " packets");
+        }
     }
 
     private static void CheckInputWindows(Action<string, bool, string> check, NetSession host, NetSession guest)
