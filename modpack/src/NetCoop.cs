@@ -43,6 +43,8 @@ namespace IFZ.ModPack
             /// <summary>NetBuild site handle for native jobs.</summary>
             public int Handle;
             public string StructureKey;
+            /// <summary>A legacy job the world can never build: kept on record, no longer retried.</summary>
+            internal bool Abandoned;
         }
 
         /// <summary>
@@ -727,7 +729,7 @@ namespace IFZ.ModPack
             for (int i = C.Jobs.Count - 1; i >= 0; i--)
             {
                 BuildJob job = C.Jobs[i];
-                if (job.Native || !job.Paid) continue;          // finished by NetBuild.Tick
+                if (job.Native || !job.Paid || job.Abandoned) continue;   // finished by NetBuild.Tick
                 job.HoursDone += hoursDelta;
                 if (job.HoursDone < job.HoursTotal) continue;
                 string error = env != null && env.CreateBuilding != null
@@ -735,6 +737,16 @@ namespace IFZ.ModPack
                     : "no world";
                 if (error != null)
                 {
+                    // A job whose saved parameters or blueprint can never work must not
+                    // retry every frame; keep the record, stop the attempts, say it once.
+                    if (!NetBuild.LegacyJobViable(job.DraftId, job.Kind, job.X, job.Z,
+                                                  job.Rotation, job.ScaleX))
+                    {
+                        job.Abandoned = true;
+                        ModPackLog.Warn("coop build job can never be built, no longer retried: "
+                                        + (job.DraftId ?? "<none>") + " (" + error + ")");
+                        continue;
+                    }
                     ModPackLog.Warn("coop build retry: " + error);
                     continue;                                    // retried next tick
                 }

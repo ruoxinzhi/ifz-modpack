@@ -361,6 +361,28 @@ namespace IFZ.ModPack
             }
         }
 
+        /// <summary>
+        /// A legacy (non-native) job can never be built when its saved parameters are
+        /// unusable or the catalogue no longer knows the blueprint. Callers ask after a
+        /// failed attempt so a permanently refused job stops retrying every frame.
+        /// Anything the world may still fix (not bound, catalogue not loaded) is viable.
+        /// </summary>
+        internal static bool LegacyJobViable(string draftId, string kind, float x, float z,
+                                             float rotation, float scaleX)
+        {
+            if (string.IsNullOrEmpty(draftId) || !NetKinds.Placeable(kind)
+                || float.IsNaN(x) || float.IsNaN(z) || float.IsInfinity(x) || float.IsInfinity(z)
+                || !NetSync.ValidPlacement(rotation, scaleX)) return false;
+            if (!_bound || _datasInstance == null || _draftById == null) return true;
+            try
+            {
+                object datas = _datasInstance.GetValue(null, null);
+                if (datas == null) return true;
+                return _draftById.Invoke(datas, new object[] { draftId }) != null;
+            }
+            catch (Exception) { return true; }
+        }
+
         /// <summary>Best-effort removal of a structure we just created.</summary>
         private static void TryDestroyStructure(object structure)
         {
@@ -1334,7 +1356,8 @@ namespace IFZ.ModPack
         {
             if (Sites.Count == 0) return "";
             Site s = Sites[0];
-            string name = s.DraftId.StartsWith("bld_") ? s.DraftId.Substring(4) : s.DraftId;
+            string draft = s.DraftId ?? "";
+            string name = draft.StartsWith("bld_") ? draft.Substring(4) : draft;
             int percent = (int)Math.Round(HeadProgress() * 100f);
             return "工地 " + name + " " + percent + "%　在场 " + s.Builders + " 人"
                    + (Sites.Count > 1 ? "　另有 " + (Sites.Count - 1) + " 处" : "");
