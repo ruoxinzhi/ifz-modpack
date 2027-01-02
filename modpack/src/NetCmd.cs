@@ -147,7 +147,9 @@ namespace IFZ.ModPack
         {
             handle = 0;
             x = z = 0f;
-            if (payload == null || payload.Length < 11) return false;
+            // U16 cmd id + U8 kind + I32 handle + I32 x + I32 z = 15 bytes; a shorter
+            // payload used to pass this guard and then throw inside the reader.
+            if (payload == null || payload.Length < 15) return false;
             NetReader r = new NetReader(payload);
             r.U16();
             if (r.U8() != SquadMove) return false;
