@@ -463,7 +463,6 @@ namespace IFZ.ModPack
             _lastDividerRestoreCheck = now;
             scanned = true;
 
-            if (!CanChangeUnitDivider(out reason)) return false;
             try
             {
                 Type t = ReflectionUtil.FindType(UpdateFrameProviderType);
@@ -474,6 +473,12 @@ namespace IFZ.ModPack
                     reason = "UpdateFrameProvider.MaxFrames not found";
                     return false;
                 }
+                // Only a reduction can orphan an update slot a live character already holds.
+                // Restoring raises the frame count back to what the game shipped with, so the
+                // character guard does not apply to it - refusing both directions is what left
+                // a switched-off modpack still throttling character updates for the session.
+                if (_originalMaxFrames < (int)field.GetValue(null) && !CanChangeUnitDivider(out reason))
+                    return false;
                 field.SetValue(null, _originalMaxFrames);
                 _originalMaxFrames = -1;
                 _lastDividerRestoreCheck = -1f;

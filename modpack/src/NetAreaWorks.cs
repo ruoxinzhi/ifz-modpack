@@ -197,14 +197,28 @@ namespace IFZ.ModPack
             }
             internal void Failed(Entry entry, string label, Exception error)
             {
-                if (++entry.Failures >= MirrorFailureLimit)
+                // A native member that is not there never appears on a retry, so a reflection
+                // mismatch used to cost three warnings and four seconds before it gave up.
+                bool permanent = IsPermanent(error);
+                int failures = ++entry.Failures;
+                if (permanent || failures >= MirrorFailureLimit)
                 {
                     Remove(entry.Key);
-                    ModPackLog.Warn(label + " dropped after " + MirrorFailureLimit + " failures | map=" + entry.Key + " | " + Detail(error));
+                    ModPackLog.Warn(label + (permanent
+                        ? " dropped: native member missing | map="
+                        : " dropped after " + MirrorFailureLimit + " failures | map=")
+                        + entry.Key + " | " + Detail(error));
                     return;
                 }
-                entry.RetryAt = Time.unscaledTime + (entry.Failures == 1 ? .5f : 2f);
+                entry.RetryAt = Time.unscaledTime + (failures == 1 ? .5f : 2f);
                 ModPackLog.Warn(label + ": " + Detail(error));
+            }
+
+            private static bool IsPermanent(Exception error)
+            {
+                for (Exception e = error; e != null; e = e.InnerException)
+                    if (e is MissingMethodException || e is MissingFieldException) return true;
+                return false;
             }
         }
         private static readonly Dictionary<string, Record> Tasks = new Dictionary<string, Record>(StringComparer.Ordinal);
@@ -643,7 +657,7 @@ namespace IFZ.ModPack
                             throw new InvalidOperationException("所选地图物已经被采集或安排了其他工作");
                         Vector3 position = Position(map);
                         float dx=position.x-item.X, dy=position.y-item.Y, dz=position.z-item.Z;
-                        if (dx*dx+dy*dy+dz*dz > 1f) throw new InvalidOperationException("地图物位置已经变化");
+                        if (dx*dx+dy*dy+dz*dz > 1f) throw new InvalidOperationException("地图物位置已经变化: map=" + item.MapId + " host=" + item.X + "," + item.Y + "," + item.Z + " local=" + position.x + "," + position.y + "," + position.z);
                         child = Invoke(map, "GetWork");
                         if (!mirror && resource != "None" && !string.Equals(Text(child, "ResourceToDrop"), resource, StringComparison.Ordinal))
                             throw new InvalidOperationException("所选地图物与资源类型不符");
@@ -1449,7 +1463,7 @@ namespace IFZ.ModPack
         private static void SetField(object target,string name,object value){FieldInfo field=Field(target,name);if(field==null)throw new MissingFieldException(name);field.SetValue(target,value);}
         private static void SetMember(object target,string name,object value){PropertyInfo property=target==null?null:GameBridge.Prop(target.GetType(),name);if(property!=null&&property.CanWrite)property.SetValue(target,value,null);else SetField(target,name,value);}
         private static MethodInfo Method(object target,string name,int count){return target==null?null:GameBridge.Method(target.GetType(),name,count);}
-        private static object Invoke(object target,string name,params object[] args){MethodInfo method=Method(target,name,args.Length);if(method==null)throw new MissingMethodException(name);return method.Invoke(target,args);}
+        private static object Invoke(object target,string name,params object[] args){MethodInfo method=Method(target,name,args.Length);if(method==null)throw new MissingMethodException(name+" ("+args.Length+" args) not found on "+(target==null?"<null>":target.GetType().FullName));return method.Invoke(target,args);}
         private static string Detail(Exception error){return (error.InnerException??error).Message;}
     }
 }
