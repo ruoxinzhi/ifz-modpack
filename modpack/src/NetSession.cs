@@ -963,7 +963,14 @@ namespace IFZ.ModPack
             if (!ReferenceEquals(_link, link)) return;
             WebRtcDataChannelLink rtc = link as WebRtcDataChannelLink;
             if (rtc != null) rtc.PumpIncoming(0, beginFrame: !early);
-            if (_role == NetRole.Client && link is INetReceiveProgress transport)
+            // Only in an active room, and only for the silence clock the room uses. During
+            // the handshake the same clock feeds liveProof, so letting a peer that keeps
+            // sending anything reset it would mean a guest that never proves its identity
+            // is never timed out - which is exactly why this used to be client-only.
+            // An active host had no reset at all, so a main-thread stall longer than
+            // IdleTimeoutSec dropped a guest whose packets were already in the inbox.
+            if ((_role == NetRole.Client || _phase == NetPhase.Active)
+                && link is INetReceiveProgress transport)
             {
                 int revision = transport.ReceiveRevision;
                 if (revision != _receiveRevision) _sinceLastRecv = 0f;
