@@ -92,6 +92,7 @@ namespace IFZ.ModPack
     {
         private readonly MemoryStream _ms = new MemoryStream(64);
         private readonly BinaryWriter _w;
+        [ThreadStatic] private static byte[] _scratch;
 
         public NetWriter()
         {
@@ -118,9 +119,16 @@ namespace IFZ.ModPack
         }
         public NetWriter Text(string s)
         {
-            byte[] b = Encoding.UTF8.GetBytes(s ?? "");
-            _w.Write(b.Length);
-            _w.Write(b);
+            if (string.IsNullOrEmpty(s)) { _w.Write(0); return this; }
+            // Encode straight into a per-thread scratch buffer. A roster or a units frame
+            // carries hundreds of strings, and one throwaway array each was most of its
+            // garbage and a large share of its time.
+            int max = Encoding.UTF8.GetMaxByteCount(s.Length);
+            byte[] scratch = _scratch;
+            if (scratch == null || scratch.Length < max) scratch = _scratch = new byte[Math.Max(max, 1024)];
+            int count = Encoding.UTF8.GetBytes(s, 0, s.Length, scratch, 0);
+            _w.Write(count);
+            _w.Write(scratch, 0, count);
             return this;
         }
 
@@ -135,6 +143,7 @@ namespace IFZ.ModPack
     public sealed class NetReader
     {
         private readonly BinaryReader _r;
+        [ThreadStatic] private static byte[] _scratch;
 
         public NetReader(byte[] payload)
         {
@@ -169,9 +178,20 @@ namespace IFZ.ModPack
         {
             int len = _r.ReadInt32();
             if (len < 0 || len > 64 * 1024) throw new IOException("bad string length " + len);
-            byte[] bytes = _r.ReadBytes(len);
-            if (bytes.Length != len) throw new EndOfStreamException("truncated string payload");
-            return Encoding.UTF8.GetString(bytes);
+            if (len == 0) return "";
+            // Read into a per-thread scratch buffer instead of allocating one array per
+            // string; the decoded string itself is the only allocation left.
+            byte[] scratch = _scratch;
+            if (scratch == null || scratch.Length < len) scratch = _scratch = new byte[Math.Max(len, 1024)];
+            Stream stream = _r.BaseStream;
+            int read = 0;
+            while (read < len)
+            {
+                int n = stream.Read(scratch, read, len - read);
+                if (n <= 0) throw new EndOfStreamException("truncated string payload");
+                read += n;
+            }
+            return Encoding.UTF8.GetString(scratch, 0, len);
         }
 
         public bool HasMore()

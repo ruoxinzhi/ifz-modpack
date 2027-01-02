@@ -330,6 +330,7 @@ namespace IFZ.ModPack
             ByKey.Clear();
             Revision++;
             if (list == null) return;
+            Dictionary<string, Base> standing = null;
             for (int i = 0; i < list.Count; i++)
             {
                 SaveData s = list[i];
@@ -341,14 +342,14 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("base record without a usable position dropped: " + s.Key);
                     continue;
                 }
-                Base b = Find(s.Key);
-                if (b != null && b.Owner != s.Owner) continue;
-                if (b == null)
+                Base b;
+                if (!ByKey.TryGetValue(s.Key, out b))
                 {
                     b = new Base { Key = s.Key, Owner = s.Owner };
                     Bases.Add(b);
                     ByKey.Add(s.Key, b);
                 }
+                else if (b.Owner != s.Owner) continue;
                 b.X = s.X; b.Z = s.Z; b.Structure = null;
                 b.Alive = s.Alive; b.FallenDay = s.FallenDay;
                 b.Partial = s.Partial > 0f && s.Partial <= 1f ? s.Partial : 1f;
@@ -357,14 +358,25 @@ namespace IFZ.ModPack
                 if (!NetBasesPatches.ValidGeometry(length, rotation)) length = rotation = 0f;
                 b.Length = length; b.Rotation = rotation;
                 // Historical records must never pass through Register's live-claim
-                // side effects. Only a saved standing headquarters can retire another.
+                // side effects. Only a saved standing headquarters can retire another,
+                // and the last standing record per owner is the one that survives.
                 if (b.Alive)
-                    for (int j = 0; j < Bases.Count; j++)
-                        if (Bases[j] != b && Bases[j].Owner == b.Owner && Bases[j].Alive)
-                        {
-                            Bases[j].Alive = false;
-                            Bases[j].FallenDay = -1;
-                        }
+                {
+                    if (standing == null) standing = new Dictionary<string, Base>(StringComparer.Ordinal);
+                    standing[b.Owner] = b;
+                }
+            }
+            if (standing == null) return;
+            for (int j = 0; j < Bases.Count; j++)
+            {
+                Base other = Bases[j];
+                if (!other.Alive) continue;
+                Base winner;
+                if (standing.TryGetValue(other.Owner ?? "", out winner) && !ReferenceEquals(other, winner))
+                {
+                    other.Alive = false;
+                    other.FallenDay = -1;
+                }
             }
         }
 

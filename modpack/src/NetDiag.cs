@@ -19,6 +19,10 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetDiag
     {
+        private static readonly long VerdictCacheTicks = 2L * System.Diagnostics.Stopwatch.Frequency;
+        private static string _hostVerdict = "", _guestVerdict = "";
+        private static long _hostVerdictAt, _guestVerdictAt;
+
         public sealed class Item
         {
             public string Label;
@@ -305,6 +309,25 @@ namespace IFZ.ModPack
 
         /// <summary>One line for the status bar; empty while everything that matters works.</summary>
         public static string Verdict(bool hosting)
+        {
+            // The status bar refreshes four times a second and Collect() builds every
+            // layer row with its own reflection probe. The verdict only changes when a
+            // layer's health changes, so it is recomputed at a slower cadence.
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (hosting)
+            {
+                if (now - _hostVerdictAt < VerdictCacheTicks) return _hostVerdict;
+                _hostVerdictAt = now;
+                _hostVerdict = BuildVerdict(true);
+                return _hostVerdict;
+            }
+            if (now - _guestVerdictAt < VerdictCacheTicks) return _guestVerdict;
+            _guestVerdictAt = now;
+            _guestVerdict = BuildVerdict(false);
+            return _guestVerdict;
+        }
+
+        private static string BuildVerdict(bool hosting)
         {
             int problems = Problems(hosting);
             if (problems == 0) return "";
