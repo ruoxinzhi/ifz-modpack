@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.5",
-  "built_at": "2027-01-02T16:02:39+08:00",
+  "built_at": "2027-01-02T16:16:35+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -27,7 +27,7 @@
         "files": 1248
       },
       "plugin_sha256": "7028914ea01c17f0a63a0b0562a55cbbe24536c81b6bafa1d3fd871fd40bc91f",
-      "harness_sha256": "0de308943bcc6d8d2638e3bbf3b4aa57d781a555ebfe63875522e7f3bf5a5b8d",
+      "harness_sha256": "5e23dd54cdd78061b02c57d131b3a56284548954d4ccd43517c1f6d6680adbb8",
       "preset_report_sha256": "d02393a41a30c9de8a9a84efa8f1e403fd0f759233e1e324145706c53f18f47e"
     },
     "installer_selftest": {
