@@ -129,10 +129,13 @@ namespace IFZ.ModPack
 
             if (matches > 1)
             {
-                if (required)
+                // An ambiguous name never resolves itself: cache the refusal and warn once
+                // instead of rescanning the type and repeating the warning on every call.
+                if (Reported.Add(key) && required)
                     ModPackLog.Warn("ref ambiguous: " + type.FullName + "." + name
                                     + " has " + matches + "+ overloads with " + parameterCount
                                     + " args; pick an explicit signature");
+                Members[key] = null;
                 return null;
             }
             if (found == null) Report("method", key, required);

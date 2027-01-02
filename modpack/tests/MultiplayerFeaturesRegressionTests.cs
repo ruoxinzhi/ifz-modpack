@@ -158,8 +158,8 @@ public static class MultiplayerFeaturesRegressionTests
     private static void ChatTests(Action<string, bool, string> check)
     {
         NetPeerRegistry.Reset();
-        NetPeerRegistry.Join("鎴夸富");
-        NetPeerRegistry.Join("瀹汉");
+        NetPeerRegistry.Join("房主");
+        NetPeerRegistry.Join("客人");
         Type chat = typeof(NetPact).Assembly.GetType("IFZ.ModPack.NetChat");
         MethodInfo reset = chat == null ? null : chat.GetMethod("Reset", Static);
         MethodInfo accept = chat == null ? null : chat.GetMethod("TryAccept", Static);
