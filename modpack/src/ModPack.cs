@@ -49,7 +49,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.5";
+        public const string Version = "1.5.1";
         public const string GameBuild = "0.26.12.15 3 BETA";
         public const string LegacyGameBuild = "0.26.12.2 14 BETA";
         public const string ConfigFolder = "IFZ.ModPack";
