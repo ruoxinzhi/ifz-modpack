@@ -1703,15 +1703,26 @@ namespace IFZ.ModPack
             ServiceRelayHosts();
             LateBind(Time.unscaledDeltaTime);
 
+            NetPerf.Begin();
             NetBuild.BeginReplicaBatch();
             try { PumpSessions(Time.unscaledDeltaTime); }
             finally { NetBuild.EndReplicaBatch(); }
+            NetPerf.End("收包");
             ServiceGuestCityLoad();
             ExpirePendingOrders();
+            NetPerf.Begin();
             NetView.Tick(Time.unscaledDeltaTime);
             NetPlayerView.Tick();
+            NetPerf.End("视图");
+            NetPerf.Begin();
             NetVision.Tick(Time.unscaledDeltaTime);
-            if (_hosting && NetVision.Active) NetAssetVision.Tick();
+            NetPerf.End("视野");
+            if (_hosting && NetVision.Active)
+            {
+                NetPerf.Begin();
+                NetAssetVision.Tick();
+                NetPerf.End("资产视野");
+            }
             ServiceReconnect();
 
             if (!SessionActive)
@@ -1780,9 +1791,14 @@ namespace IFZ.ModPack
 
                 NetPerf.Begin();
                 NetBasesPatches.Watch();
-                if (_rosterBaseRevision != NetBases.Revision
-                    || _rosterOwnershipRevision != NetCoop.OwnershipRevision) BroadcastRoster();
                 NetPerf.End("基地");
+                if (_rosterBaseRevision != NetBases.Revision
+                    || _rosterOwnershipRevision != NetCoop.OwnershipRevision)
+                {
+                    NetPerf.Begin();
+                    BroadcastRoster();
+                    NetPerf.End("名册");
+                }
                 NetPerf.Begin();
                 NetPvp.Tick(GameBridge.Now);
                 NetPerf.End("掠夺");
@@ -5513,15 +5529,21 @@ namespace IFZ.ModPack
         private static void HostBroadcast(float dt)
         {
             BroadcastClock();
+            NetPerf.Begin();
             NetStructureOrders.Tick(dt, NetRoom.Broadcast);
+            NetPerf.End("指令");
+            NetPerf.Begin();
             NetHost.AttributePlayerSquads();
+            NetPerf.End("归属");
             // Native events can create waves without SpawnSwarm. Bounded resync also
             // repairs pre-load packets and announces retired waves to every guest.
             if (NetCadence.Due(ref _hordeClock, dt, .5f))
             {
+                NetPerf.Begin();
                 foreach (WaveState wave in NetHorde.Collect(true))
                     NetRoom.Broadcast(NetCmd.EncWave(wave));
                 NetRoom.Broadcast(NetHorde.CollectVirtualGroups());
+                NetPerf.End("波次");
             }
             // squads: check every frame, send at most ~30 times a second. Collect() keeps
             // a baseline and returns only squads that actually changed, so a standing
@@ -5533,6 +5555,7 @@ namespace IFZ.ModPack
             if (_groupClock >= 1f / 30f)
             {
                 _groupClock %= 1f / 30f;
+                NetPerf.Begin();
                 List<GroupState> squads = NetGroups.Collect();
                 if (squads.Count > 0)
                 {
@@ -5540,12 +5563,14 @@ namespace IFZ.ModPack
                     update.PreferFast = !NetGroups.LastCollectedNeedsReliable;
                     NetRoom.Broadcast(update);
                 }
+                NetPerf.End("群组");
             }
             // people: 10 Hz ring sample, so the guest's world follows ours
             _unitClock += dt;
             if (_unitClock >= NetDelta.SendInterval)
             {
                 _unitClock %= NetDelta.SendInterval;
+                NetPerf.Begin();
                 List<UnitState> people = NetUnits.Collect();
                 if (people.Count > 0)
                 {
@@ -5553,6 +5578,7 @@ namespace IFZ.ModPack
                     update.PreferFast = !NetUnits.LastCollectedNeedsReliable;
                     NetRoom.Broadcast(update);
                 }
+                NetPerf.End("人员");
             }
             // wounds: check every frame, send at most 20 times a second. NetCombat keeps
             // a per-person baseline and rotates through the roster, so a hit is caught in
@@ -5561,8 +5587,10 @@ namespace IFZ.ModPack
             if (_combatClock >= 0.05f)
             {
                 _combatClock %= 0.05f;
+                NetPerf.Begin();
                 List<CombatState> wounds = NetCombat.Collect();
                 if (wounds.Count > 0) NetRoom.Broadcast(NetCmd.EncCombat(wounds));
+                NetPerf.End("伤势");
             }
             // The raw movement stream predates native unit/group mirrors and
             // no production renderer consumes it. Keep receiving Delta frames
@@ -5576,12 +5604,14 @@ namespace IFZ.ModPack
             if (_slowClock >= 0.1f)
             {
                 _slowClock %= 0.1f;
+                NetPerf.Begin();
                 List<NetRoom.Entry> peers = NetRoom.Snapshot;
                 if (peers.Count > 0)
                 {
                     SharedSlowFields shared = CaptureSharedSlowFields();
                     for (int i = 0; i < peers.Count; i++) SendSlowStateWithShared(peers[i].Session, false, shared);
                 }
+                NetPerf.End("慢状态");
             }
         }
 

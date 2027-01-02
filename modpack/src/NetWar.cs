@@ -162,15 +162,25 @@ namespace IFZ.ModPack
         /// dt in seconds, called every host tick. Only bases that somebody is actually
         /// standing on accumulate pressure; everyone else's decays back to zero.
         /// </summary>
+        private const float IdleSweepSeconds = 0.5f;
+        // Start due, so the first idle tick still sweeps and clears.
+        private static float _idleClock = IdleSweepSeconds;
+
         public static int Tick(float dt)
         {
             if (dt <= 0f) return 0;
             if (!NetPvp.Enabled || NetPact.AtPeace)
             {
-                NetCoop.PruneControlled();
-                Pressure.Clear();
-                Attackers.Clear();
-                Subjects.Clear();
+                // Nothing accumulates while the room is at peace, so the idle sweep does not
+                // need to run every frame: PruneControlled walks every controlled structure
+                // through native reflection, and the three clears are pure overhead at 60 Hz.
+                if (NetCadence.Due(ref _idleClock, dt, IdleSweepSeconds))
+                {
+                    NetCoop.PruneControlled();
+                    Pressure.Clear();
+                    Attackers.Clear();
+                    Subjects.Clear();
+                }
                 return 0;
             }
             List<GroupState> groups = Groups();

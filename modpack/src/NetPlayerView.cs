@@ -266,16 +266,20 @@ namespace IFZ.ModPack
         public static bool PrivateStatusPrefix(object __instance)
         { return !OtherPlayer(GameBridge.Member(__instance, "Group")); }
 
+        // Not readonly: the regression harness restores static readonly collections by
+        // Clear()/Add(), which a raw array refuses.
+        private static Type[] BoolArgument = { typeof(bool) };
+
         private static void Invoke(object target, string method)
         {
-            MethodInfo call = target.GetType().GetMethod(method, Instance, null, Type.EmptyTypes, null);
+            MethodInfo call = GameBridge.MethodNoArgs(target.GetType(), method);
             if (call != null) call.Invoke(target, null);
         }
 
         private static void SetPartActive(object part, bool active)
         {
             object go = GameBridge.Member(part, "gameObject") ?? GameBridge.Member(part, "cachedGameObject");
-            MethodInfo set = go == null ? null : go.GetType().GetMethod("SetActive", new[] { typeof(bool) });
+            MethodInfo set = go == null ? null : GameBridge.MethodWith(go.GetType(), "SetActive", BoolArgument);
             if (set != null) set.Invoke(go, new object[] { active });
         }
 
@@ -347,7 +351,7 @@ namespace IFZ.ModPack
             if (!OtherPlayer(__instance)) return true;
             Entry entry = Observe(__instance);
             if (entry == null || entry.Spotted || RelationTo(NetCoop.OwnerOfGroup(__instance)) == Relation.Allied) return false;
-            MethodInfo visible = __instance.GetType().GetMethod("IsVisible", Instance, null, Type.EmptyTypes, null);
+            MethodInfo visible = GameBridge.MethodNoArgs(__instance.GetType(), "IsVisible");
             if (visible != null && !object.Equals(visible.Invoke(__instance, null), true)) return false;
             try
             {
@@ -420,7 +424,7 @@ namespace IFZ.ModPack
             if (!ReferenceEquals(GameBridge.Member(header, "_displayedStructure"), state.Structure)) return;
             string owner = NetCoop.OwnerOfStructure(state.Structure);
             bool other = _live && !string.IsNullOrEmpty(owner) && owner != _observer;
-            MethodInfo getName = state.Structure.GetType().GetMethod("GetName", Instance, null, Type.EmptyTypes, null);
+            MethodInfo getName = GameBridge.MethodNoArgs(state.Structure.GetType(), "GetName");
             string name = getName == null ? "" : getName.Invoke(state.Structure, null) as string;
             name = Clean(name);
             string identity = other ? name + "\n" + PlayerIdentity(owner) : null;
@@ -464,7 +468,7 @@ namespace IFZ.ModPack
         public static void ShowGroupInfo(object group)
         {
             object controller = GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController");
-            MethodInfo show = controller == null ? null : controller.GetType().GetMethod("ShowGroupInfoPanel", Instance);
+            MethodInfo show = controller == null ? null : GameBridge.Method(controller.GetType(), "ShowGroupInfoPanel");
             if (show == null)
             { ModPackLog.Warn("native player group information unavailable"); return; }
             show.Invoke(controller, new[] { group });
@@ -657,7 +661,7 @@ namespace IFZ.ModPack
             _arrowEnemy.SetValue(__instance, hostile);
             // Player groups are visible before SetGroup subscribes to fog events.
             // Seed the same native gate; subsequent Show/Hide events keep it current.
-            MethodInfo visible = group.GetType().GetMethod("IsVisible", Instance, null, Type.EmptyTypes, null);
+            MethodInfo visible = GameBridge.MethodNoArgs(group.GetType(), "IsVisible");
             if (visible != null) _arrowFog.SetValue(__instance,
                 object.Equals(visible.Invoke(group, null), true) && NetVision.Visible(group));
             _updateArrowVisibility.Invoke(__instance, null);
@@ -670,7 +674,7 @@ namespace IFZ.ModPack
             object controller = GameBridge.Resolve("Controllers.DistancePointerController");
             IList arrows = GameBridge.Member(controller, "PointerAims") as IList;
             if (arrows == null || arrows.Contains(arrow)) return;
-            MethodInfo subscribe = controller.GetType().GetMethod("Subscribe", Instance);
+            MethodInfo subscribe = GameBridge.Method(controller.GetType(), "Subscribe");
             if (subscribe == null) return;
             subscribe.Invoke(controller, new[] { arrow });
             entry.Arrow = arrow; entry.ArrowController = controller;
@@ -681,7 +685,7 @@ namespace IFZ.ModPack
             if (entry == null || entry.Arrow == null) return;
             if (GameBridge.Alive(entry.ArrowController))
             {
-                MethodInfo remove = entry.ArrowController.GetType().GetMethod("Unsubscribe", Instance);
+                MethodInfo remove = GameBridge.Method(entry.ArrowController.GetType(), "Unsubscribe");
                 if (remove != null) remove.Invoke(entry.ArrowController, new[] { entry.Arrow });
             }
             entry.Arrow = entry.ArrowController = null;
@@ -775,7 +779,7 @@ namespace IFZ.ModPack
                 PresentDetails(pointer, group);
                 if (highlighted)
                 {
-                    MethodInfo highlight = pointer.GetType().GetMethod("HighlightIcon", Instance);
+                    MethodInfo highlight = GameBridge.Method(pointer.GetType(), "HighlightIcon");
                     if (highlight != null) highlight.Invoke(pointer, null);
                 }
                 _refreshCircles.Invoke(group, null);

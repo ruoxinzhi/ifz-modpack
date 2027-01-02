@@ -25,23 +25,30 @@ namespace IFZ.ModPack
         private static float _windowStart;
 
         /// <summary>
-        /// One reused stopwatch: Stopwatch is the most precise clock available on both the
-        /// game runtime and the offline host, and reusing it keeps sampling allocation-free.
+        /// A start-timestamp stack instead of one shared stopwatch: the host tick now samples
+        /// a subsystem inside another subsystem's sample, and a single stopwatch silently
+        /// reported the outer key's elapsed time for the inner one. Reading the raw counter
+        /// keeps a sample allocation-free, exactly like the stopwatch did.
         /// </summary>
-        private static readonly Stopwatch Clock = new Stopwatch();
+        private const int MaxDepth = 8;
+        // Not readonly: the regression harness restores static readonly collections by
+        // Clear()/Add(), which a raw array refuses.
+        private static long[] Started = new long[MaxDepth];
+        private static int _depth;
 
         public static void Begin()
         {
-            Clock.Reset();
-            Clock.Start();
+            if (_depth < MaxDepth) Started[_depth] = Stopwatch.GetTimestamp();
+            _depth++;
         }
 
         /// <summary>Close the sample opened by Begin() and attribute it to <paramref name="key"/>.</summary>
         public static void End(string key)
         {
-            if (key == null) return;
-            Clock.Stop();
-            float ms = (float)Clock.Elapsed.TotalMilliseconds;
+            if (_depth > 0) _depth--;
+            if (key == null || _depth >= MaxDepth) return;
+            double ticks = Stopwatch.GetTimestamp() - Started[_depth];
+            float ms = (float)(ticks * 1000d / Stopwatch.Frequency);
             if (ms < 0f) ms = 0f;
             Stat s;
             if (!Stats.TryGetValue(key, out s)) { s = new Stat(); Stats[key] = s; }
@@ -59,6 +66,7 @@ namespace IFZ.ModPack
         {
             Stats.Clear();
             _windowStart = Now();
+            _depth = 0;
         }
 
         /// <summary>Average and peak milliseconds per call, for one key. Empty when unseen.</summary>

@@ -72,6 +72,76 @@ namespace IFZ.ModPack
         private static readonly Dictionary<MethodParamKey, MethodInfo> MethodsByArity = new Dictionary<MethodParamKey, MethodInfo>();
         private static readonly Dictionary<MemberCacheKey, FieldInfo> DeclaredFields = new Dictionary<MemberCacheKey, FieldInfo>();
 
+        private struct MethodSignatureKey : IEquatable<MethodSignatureKey>
+        {
+            private readonly Type _type;
+            private readonly string _name;
+            private readonly Type[] _argTypes;
+            private readonly int _flags;
+            public MethodSignatureKey(Type type, string name, Type[] argTypes, int flags)
+            { _type = type; _name = name; _argTypes = argTypes; _flags = flags; }
+            public bool Equals(MethodSignatureKey other)
+            {
+                if (!ReferenceEquals(_type, other._type) || _flags != other._flags
+                    || !string.Equals(_name, other._name, StringComparison.Ordinal)) return false;
+                Type[] a = _argTypes, b = other._argTypes;
+                if (ReferenceEquals(a, b)) return true;
+                if (a == null || b == null || a.Length != b.Length) return false;
+                for (int i = 0; i < a.Length; i++) if (!ReferenceEquals(a[i], b[i])) return false;
+                return true;
+            }
+            public override bool Equals(object value)
+            { return value is MethodSignatureKey && Equals((MethodSignatureKey)value); }
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = _type == null ? 0 : RuntimeHelpers.GetHashCode(_type);
+                    h = (h * 397) ^ (_name == null ? 0 : StringComparer.Ordinal.GetHashCode(_name));
+                    h = (h * 397) ^ _flags;
+                    if (_argTypes != null)
+                        for (int i = 0; i < _argTypes.Length; i++)
+                            h = (h * 397) ^ (_argTypes[i] == null ? 0 : RuntimeHelpers.GetHashCode(_argTypes[i]));
+                    return h;
+                }
+            }
+        }
+
+        private static readonly Dictionary<MethodSignatureKey, MethodInfo> MethodsBySignature =
+            new Dictionary<MethodSignatureKey, MethodInfo>();
+
+        /// <summary>
+        /// Instance or static method with an exact parameter list, cached. Type.GetMethod walks
+        /// the whole method table on every call, and the sync hot paths resolve one per icon,
+        /// per character and per part, so an uncached lookup there costs more than the work
+        /// around it. <paramref name="argTypes"/> must not be mutated after the first call.
+        /// </summary>
+        public static MethodInfo MethodWith(Type type, string name, Type[] argTypes, BindingFlags flags)
+        {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            if (argTypes == null) argTypes = Type.EmptyTypes;
+            var key = new MethodSignatureKey(type, name, argTypes, (int)flags);
+            MethodInfo cached;
+            if (MethodsBySignature.TryGetValue(key, out cached)) return cached;
+            MethodInfo found = type.GetMethod(name, flags, null, argTypes, null);
+            MethodsBySignature[key] = found;
+            return found;
+        }
+
+        /// <summary>Same lookup with the flags Type.GetMethod(name, types) uses by default.</summary>
+        public static MethodInfo MethodWith(Type type, string name, Type[] argTypes)
+        {
+            return MethodWith(type, name, argTypes,
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static);
+        }
+
+        /// <summary>Public or non-public instance method that takes no parameters, cached.</summary>
+        public static MethodInfo MethodNoArgs(Type type, string name)
+        {
+            return MethodWith(type, name, Type.EmptyTypes,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        }
+
         public static void Reset()
         {
             _clock = null;

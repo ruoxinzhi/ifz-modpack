@@ -633,8 +633,12 @@ namespace IFZ.ModPack
                 try { if (pair.Value.SwapEvent != null && pair.Value.SwapHandler != null) pair.Value.SwapEvent.RemoveEventHandler(pair.Key, pair.Value.SwapHandler); }
                 catch (Exception) { }
             }
-            MembershipWatches.Clear(); HostMembers.Clear(); GroupsById.Clear(); RetiredMembershipGroups.Clear(); _membershipGeneration = 0;
+            MembershipWatches.Clear(); HostMembers.Clear(); GroupsById.Clear(); RetiredMembershipGroups.Clear(); _membershipGeneration = 0; _squadsLookupDone = false;
         }
+
+        private static Type _squadsControllerType;
+        private static PropertyInfo _squadsProperty;
+        private static bool _squadsLookupDone;
 
         private static List<object> Gather()
         {
@@ -652,9 +656,17 @@ namespace IFZ.ModPack
             // the player's own squads may be tracked by a separate controller
             try
             {
-                Type squadsType = ReflectionUtil.FindType("Gameplay.Units.SquadsController");
-                PropertyInfo prop = squadsType == null ? null
-                    : squadsType.GetProperty("Squads", BindingFlags.Public | BindingFlags.Instance);
+                // The type and property lookup used to run on every Gather(), and Gather()
+                // runs at the squad send rate plus every baseline and resync pass.
+                if (!_squadsLookupDone)
+                {
+                    _squadsControllerType = ReflectionUtil.FindType("Gameplay.Units.SquadsController");
+                    _squadsProperty = _squadsControllerType == null ? null
+                        : _squadsControllerType.GetProperty("Squads", BindingFlags.Public | BindingFlags.Instance);
+                    _squadsLookupDone = true;
+                }
+                Type squadsType = _squadsControllerType;
+                PropertyInfo prop = _squadsProperty;
                 object squadsController = squadsType == null ? null
                     : GameBridge.Resolve("Gameplay.Units.SquadsController");
                 IEnumerable squads = prop == null || squadsController == null

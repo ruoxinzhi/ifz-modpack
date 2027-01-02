@@ -165,10 +165,15 @@ namespace IFZ.ModPack
         { return !string.IsNullOrEmpty(observer) && !string.IsNullOrEmpty(owner)
             && (observer == owner || NetPact.AreAllied(observer, owner)); }
 
+        // Not readonly: the regression harness restores static readonly collections by
+        // Clear()/Add(), which a raw array refuses.
+        private static Type[] TypeArgument = { typeof(Type) };
+        private static Type[] BoolArgument = { typeof(bool) };
+
         private static object Parent(object component, Type type)
         {
             if (component == null || type == null) return null;
-            MethodInfo get = component.GetType().GetMethod("GetComponentInParent", new[] { typeof(Type) });
+            MethodInfo get = GameBridge.MethodWith(component.GetType(), "GetComponentInParent", TypeArgument);
             return get == null ? null : get.Invoke(component, new object[] { type });
         }
 
@@ -500,7 +505,7 @@ namespace IFZ.ModPack
 
         private static bool NativeVisible(object group)
         {
-            MethodInfo visible = group.GetType().GetMethod("IsVisible", Instance, null, Type.EmptyTypes, null);
+            MethodInfo visible = GameBridge.MethodNoArgs(group.GetType(), "IsVisible");
             return visible == null || object.Equals(visible.Invoke(group, null), true);
         }
 
@@ -518,7 +523,7 @@ namespace IFZ.ModPack
 
         private static void Invoke(object target, string name)
         {
-            MethodInfo method = target == null ? null : target.GetType().GetMethod(name, Instance, null, Type.EmptyTypes, null);
+            MethodInfo method = target == null ? null : GameBridge.MethodNoArgs(target.GetType(), name);
             if (method != null) method.Invoke(target, null);
         }
 
@@ -528,7 +533,7 @@ namespace IFZ.ModPack
         private static void SetPart(object part, bool active)
         {
             object go = GameBridge.Member(part, "gameObject");
-            MethodInfo set = go == null ? null : go.GetType().GetMethod("SetActive", new[] { typeof(bool) });
+            MethodInfo set = go == null ? null : GameBridge.MethodWith(go.GetType(), "SetActive", BoolArgument);
             if (set != null) set.Invoke(go, new object[] { active });
         }
 
@@ -595,7 +600,7 @@ namespace IFZ.ModPack
             {
                 object person = entry.Value.Target;
                 if (!GameBridge.Alive(entry.Key) || !GameBridge.Alive(person)) continue;
-                MethodInfo inside = person.GetType().GetMethod("IsInsideEnterable", Instance, null, Type.EmptyTypes, null);
+                MethodInfo inside = GameBridge.MethodNoArgs(person.GetType(), "IsInsideEnterable");
                 if (inside == null || !object.Equals(inside.Invoke(person, null), true)) SetPart(entry.Key, true);
             }
         }
@@ -613,11 +618,13 @@ namespace IFZ.ModPack
         public static void CharacterPostfix(object __instance)
         {
             if (!Live()) return;
+            NetPerf.Begin();
             object group = GameBridge.Member(__instance, "IGroup");
-            if (group == null || MemberVisible(group, __instance)) return;
+            if (group == null || MemberVisible(group, __instance)) { NetPerf.End("角色显隐"); return; }
             object model = GameBridge.Member(__instance, "View");
             if (GameBridge.Alive(model))
             { Observe(group).HiddenModels[model] = new WeakReference(__instance); SetPart(model, false); }
+            NetPerf.End("角色显隐");
         }
 
         public static void PointerPostfix(object __instance)
@@ -645,6 +652,10 @@ namespace IFZ.ModPack
         public static void IconPostfix(object __instance)
         {
             if (!Live()) return;
+            // A zoom or layer change makes the game refresh every icon at once, so this hook
+            // is where a frame-sized spike hides. Sample it, and reuse the identity we just
+            // read instead of resolving the same structure twice.
+            NetPerf.Begin();
             object structure = GameBridge.Member(__instance, "_structure");
             IconView state;
             if (!_iconViews.TryGetValue(__instance, out state))
@@ -656,11 +667,14 @@ namespace IFZ.ModPack
             state.Key = GameBridge.Alive(structure) ? NetHeadquarters.Key(structure) : null;
             state.Hidden = HideIcon(state);
             if (state.Hidden) SetPart(__instance, false);
+            NetPerf.End("图标");
         }
 
         private static bool HideIcon(IconView state)
         {
             if (string.IsNullOrEmpty(state.Key)) return false;
+            // IconPostfix already resolved this structure's identity a few lines above, so
+            // the sight test takes it instead of asking the native object for it again.
             if (!Hosting())
             {
                 if (HiddenStructures.Contains(state.Key)) return true;
@@ -668,7 +682,7 @@ namespace IFZ.ModPack
             }
             string owner = NetBases.Find(state.Key)?.Owner ?? NetCoop.IndexedStructureOwner(state.Key);
             return !string.IsNullOrEmpty(owner) && !Shared(_observer(), owner)
-                && !StructureInSight(_observer(), state.Structure);
+                && !StructureInSight(_observer(), state.Structure, state.Key);
         }
 
         private static void RefreshIconVisibility()
@@ -955,9 +969,12 @@ namespace IFZ.ModPack
         { if (!string.IsNullOrEmpty(owner) && !string.IsNullOrEmpty(key)) For(owner).Structures.Add(key); }
 
         private static bool StructureInSight(string owner, object structure)
+        { return StructureInSight(owner, structure, NetHeadquarters.Key(structure)); }
+
+        /// <summary>Same test for a caller that already holds the structure's identity.</summary>
+        private static bool StructureInSight(string owner, object structure, string key)
         {
             if (!GameBridge.Alive(structure)) return false;
-            string key = NetHeadquarters.Key(structure);
             if (!string.IsNullOrEmpty(key) && CanSeeStructure(owner, key)) return true;
             float x, z;
             return NetPick.PositionOf(structure, out x, out z) && CanSee(owner, x, z);

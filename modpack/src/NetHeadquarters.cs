@@ -693,18 +693,18 @@ namespace IFZ.ModPack
         }
         private static object Read(object instance, string field)
         {
-            FieldInfo f = instance.GetType().GetField(field, Instance);
+            FieldInfo f = GameBridge.Field(instance.GetType(), field);
             return f == null ? null : f.GetValue(instance);
         }
         private static void Write(object instance, string field, object value)
         {
-            FieldInfo f = instance.GetType().GetField(field, Instance);
+            FieldInfo f = GameBridge.Field(instance.GetType(), field);
             if (f == null) throw new MissingFieldException(field);
             f.SetValue(instance, value);
         }
         private static object Invoke(object instance, string method, object[] args)
         {
-            MethodInfo m = instance.GetType().GetMethod(method, Instance);
+            MethodInfo m = GameBridge.Method(instance.GetType(), method);
             if (m == null) throw new MissingMethodException(method);
             return m.Invoke(instance, args);
         }
