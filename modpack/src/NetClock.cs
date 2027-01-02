@@ -493,6 +493,9 @@ namespace IFZ.ModPack
         public static void Follow(int day, int hour, float speed)
         {
             if (_precise) return;
+            // Apply writes HostSpeed straight into the native speed setter, so a malformed
+            // heartbeat must never get past this point with a non-finite or absurd value.
+            if (float.IsNaN(speed) || float.IsInfinity(speed) || speed < 0f || speed > 100f) return;
             if (day != HostDay || hour < HostHour || speed <= 0f) _trackingRunningDay = false;
             HostDay = day;
             HostHour = hour;

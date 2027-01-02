@@ -662,6 +662,28 @@ public static class NativeBuildPersistenceRegressionTests
             return NetBuild.SiteCount == 0 && NetBuild.KeyedHandle("saved-tower") == 0
                 && !NetCoop.HasPendingJobs;
         });
+        Case(check, "Legacy paid job that can never be built is abandoned after one failed attempt", delegate(Fixture f)
+        {
+            f.Start("seed-tower", 12f, 30f);                     // materialise the p1 seat in the snapshot
+            JObject paper = JObject.Parse(NetCoop.CaptureSaveSnapshot());
+            paper["Seats"]["p1"]["Jobs"] = JArray.FromObject(new[]
+            {
+                new { DraftId = "", Kind = "farmland", X = 12f, Z = 30f, Rotation = 0f, ScaleX = 1f,
+                      HoursTotal = 0f, HoursDone = 0f, Native = false, Paid = true, StructureKey = "" }
+            });
+            f.Load(paper.ToString());
+            int attempts = 0;
+            CoopEnv env = new CoopEnv
+            {
+                CreateBuilding = delegate(string draftId, string kind, float x, float z, float rotation, float scaleX)
+                { attempts++; return "world refuses this job"; }
+            };
+            for (int i = 0; i < 6; i++) NetCoop.TickJobs(100f + i * 3600f, env);
+            object job = NetCoop.Jobs.Count == 1 ? NetCoop.Jobs[0] : null;
+            FieldInfo abandoned = job == null ? null : job.GetType().GetField("Abandoned",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            return attempts == 1 && abandoned != null && object.Equals(abandoned.GetValue(job), true);
+        });
     }
 
     internal static void TextureRefreshBatch(Action<string, bool, string> check)

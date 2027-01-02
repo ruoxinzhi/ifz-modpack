@@ -207,6 +207,11 @@ namespace IFZ.ModPack
             // resource means "no order" - rejecting id<=0 made the guest drop the very
             // first delivery for its whole 72-hour window.
             if (id < 0 || string.IsNullOrEmpty(resource)) { _current = null; return; }
+            // The amounts arrive as raw floats and are shown and divided on this side, so
+            // the bounds Import applies to a saved order decide whether this one is usable.
+            if (float.IsNaN(goal) || float.IsInfinity(goal) || goal <= 0f
+                || float.IsNaN(pool) || float.IsInfinity(pool)
+                || pool < 0f || pool > goal + 0.001f) { _current = null; return; }
             State s = _current;
             if (s == null || s.Id != id)
             {
