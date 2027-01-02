@@ -374,6 +374,9 @@ namespace IFZ.ModPack
                 || float.IsNaN(x) || float.IsNaN(z) || float.IsInfinity(x) || float.IsInfinity(z)
                 || !NetSync.ValidPlacement(rotation, scaleX)) return false;
             if (!_bound || _datasInstance == null || _draftById == null) return true;
+            // A world that is still loading refuses the job for now; its catalogue may not
+            // know a blueprint yet, so a miss there says nothing about the job itself.
+            if (!NativeWorldReady()) return true;
             try
             {
                 object datas = _datasInstance.GetValue(null, null);

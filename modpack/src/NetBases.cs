@@ -334,6 +334,13 @@ namespace IFZ.ModPack
             {
                 SaveData s = list[i];
                 if (s == null || string.IsNullOrEmpty(s.Key) || string.IsNullOrEmpty(s.Owner)) continue;
+                // A record without a usable position can never be mirrored, traded with or
+                // measured, and the roster it feeds is rejected by a guest for exactly that.
+                if (float.IsNaN(s.X) || float.IsInfinity(s.X) || float.IsNaN(s.Z) || float.IsInfinity(s.Z))
+                {
+                    ModPackLog.Warn("base record without a usable position dropped: " + s.Key);
+                    continue;
+                }
                 Base b = Find(s.Key);
                 if (b != null && b.Owner != s.Owner) continue;
                 if (b == null)
@@ -346,7 +353,9 @@ namespace IFZ.ModPack
                 b.Alive = s.Alive; b.FallenDay = s.FallenDay;
                 b.Partial = s.Partial > 0f && s.Partial <= 1f ? s.Partial : 1f;
                 b.Horizontal = s.Horizontal;
-                b.Length = s.Length; b.Rotation = s.Rotation;
+                float length = s.Length, rotation = s.Rotation;
+                if (!NetBasesPatches.ValidGeometry(length, rotation)) length = rotation = 0f;
+                b.Length = length; b.Rotation = rotation;
                 // Historical records must never pass through Register's live-claim
                 // side effects. Only a saved standing headquarters can retire another.
                 if (b.Alive)
