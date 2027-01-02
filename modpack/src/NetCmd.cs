@@ -684,12 +684,21 @@ namespace IFZ.ModPack
                 int bases = r.U16();
                 if (bases > 4096) throw new InvalidOperationException("invalid base roster");
                 for (int i = 0; i < bases; i++)
-                    state.Bases.Add(new NetBases.SaveData
+                {
+                    var saved = new NetBases.SaveData
                     {
                         Key = r.Text(), Owner = r.Text(), X = r.F32(), Z = r.F32(),
                         Alive = r.Bool(), FallenDay = r.I32(), Partial = r.F32(), Horizontal = r.Bool(),
                         Length = r.F32(), Rotation = r.F32()
-                    });
+                    };
+                    // Positions feed distance checks and the mirror geometry reaches the
+                    // native adapter; a malformed roster must not carry NaN into either.
+                    if (float.IsNaN(saved.X) || float.IsInfinity(saved.X)
+                        || float.IsNaN(saved.Z) || float.IsInfinity(saved.Z)
+                        || !NetBasesPatches.ValidGeometry(saved.Length, saved.Rotation))
+                        throw new InvalidOperationException("invalid base geometry");
+                    state.Bases.Add(saved);
+                }
                 state.HasBases = true;
             }
             if (r.HasMore())
