@@ -302,6 +302,7 @@ namespace IFZ.ModPack
 
         private static PlayerSquadOwnership TrackPlayerSquad(object squad)
         {
+            if (NetPatches.Hosting) NetLoot.WatchDetector(GameBridge.Member(squad, "ResourceDetection") as UnityEngine.Component);
             var cached = new PlayerSquadOwnership { Listener = new SquadOwnershipListener(squad) };
             SubscribePlayerSquadEvent(squad, cached, "CharactersNumberChanged", "MembershipChanged");
             SubscribePlayerSquadEvent(squad, cached, "OnCharactersSwaped", "CharactersSwapped");

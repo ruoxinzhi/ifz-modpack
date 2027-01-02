@@ -277,8 +277,9 @@ namespace IFZ.ModPack
                 RaidDecision decision = ThreatDirector.Evaluate(now, hour, hourSeconds, UnityEngine.Random.value);
                 if (decision == RaidDecision.None) return;
 
-                // Cleared ground can absorb a raid before it ever forms up.
-                if (SecurityPatches.TryAbsorbRaid()) return;
+                // Cleared ground can call off a night raid, never the forced daytime wave:
+                // QuietEscalation exists so the map can never become permanently safe.
+                if (decision == RaidDecision.NightRaid && SecurityPatches.TryAbsorbRaid()) return;
 
                 _spawnMethod.Invoke(__instance, new object[] { null });
                 ThreatDirector.OnSwarmSpawned(now);

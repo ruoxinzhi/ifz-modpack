@@ -731,6 +731,7 @@ namespace Controllers
     public sealed class BuildingsController
     {
         public System.Collections.IEnumerable Buildings { get; set; }
+        public System.Collections.IEnumerable AdaptedBuildings { get; set; }
         public void Register(object building) { }
     }
 }

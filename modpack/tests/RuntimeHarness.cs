@@ -100,6 +100,10 @@ namespace Gameplay.Units.Spawning
         public int SpawnCount;
         public readonly List<Gameplay.Units.Swarms.Swarm> StubSwarms = new List<Gameplay.Units.Swarms.Swarm>();
         public IReadOnlyList<Gameplay.Units.Swarms.Swarm> Swarms { get { return StubSwarms; } }
+public Gameplay.Units.Swarms.Swarm Get(string id)
+{
+return StubSwarms.Find(swarm => swarm != null && swarm.Id == id);
+}
         public Gameplay.Units.Swarms.Swarm CreateSwarm(string id)
         {
             var swarm = new Gameplay.Units.Swarms.Swarm { Id = id }; StubSwarms.Add(swarm); return swarm;
@@ -187,6 +191,13 @@ namespace Gameplay.Units.Characters
 
         // Real game credits kills here; used by the veterancy and specialisation layers.
         private void OnSuccessfulAttack(object opponent, object weaponToUse) { }
+
+        // The reload gate asks the game's own reach selector which weapon the attack would
+        // use; this stand-in returns whatever the test armed.
+        public object WeaponToUse;
+
+        private object SelectWeaponToUseByReach(UnityEngine.Vector3 targetPosition, object weapon = null)
+        { return weapon ?? WeaponToUse; }
     }
 
     public class Character : UnityEngine.Object
@@ -202,6 +213,10 @@ namespace Gameplay.Units.Characters
         // Stage 26 overwatch: the postfix reflects IsSoldier/Enterable on the character.
         public Gameplay.Rebuilding.Structure Enterable;
         public bool IsSoldier { get; set; }
+
+        // The combat sidecar keys magazine state on the fight handler the character owns.
+        public object FightModule;
+        public object Weapon;
 
         public Character()
         {
@@ -1126,9 +1141,27 @@ public static class Program
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--functional-coop-authority-only") >= 0)
+            {
+                FunctionalCoopAuthorityRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--functional-native-only") >= 0)
             {
                 FunctionalNativeAuditRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--native-order-only") >= 0)
+            {
+                NativeOrderRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--loot-only") >= 0)
+            {
+                LootRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -1308,6 +1341,7 @@ public static class Program
             if (Array.IndexOf(args, "--full-audit-structure-refresh-only") >= 0)
             {
                 FullAuditStructureRefreshScaleRegressionTests.Run(Check);
+                LootRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -2005,15 +2039,21 @@ public static class Program
                 new Gameplay.Units.Characters.Character("Player");
             soldier.Health.SetHp(20f);
             float lethal = 50f;
+            object[] lethalState;
             CombatPatches.ReceiveDamagePrefix(soldier, ref lethal, rifle,
-                Gameplay.Units.SubtractionHpReason.Enemy);
+                Gameplay.Units.SubtractionHpReason.Enemy, out lethalState);
+            soldier.Health.SubtractHp(lethal, Gameplay.Units.SubtractionHpReason.Enemy);
+            CombatPatches.ReceiveDamageFinalizer(soldier, lethalState);
             Check("Stage 12 last stand leaves the soldier at 1 hp",
-                  Math.Abs(lethal - 19f) < 0.01f, "dmg=" + lethal);
+                  Math.Abs(lethal - 19f) < 0.01f && Math.Abs(soldier.Health.Hp - 1f) < 0.01f
+                  && CombatPatches.Saves == 1,
+                  "dmg=" + lethal + " hp=" + soldier.Health.Hp + " saves=" + CombatPatches.Saves);
             float secondHit = 50f;
+            object[] secondState;
             CombatPatches.ReceiveDamagePrefix(soldier, ref secondHit, rifle,
-                Gameplay.Units.SubtractionHpReason.Enemy);
+                Gameplay.Units.SubtractionHpReason.Enemy, out secondState);
             Check("Stage 12 last stand will not fire twice in its cooldown",
-                  Math.Abs(secondHit - 50f) < 0.01f, "dmg=" + secondHit);
+                  Math.Abs(secondHit - 50f) < 0.01f && secondState == null, "dmg=" + secondHit);
 
             float aggro = 100f;
             CombatPatches.GetAggroPointsPostfix(ref aggro);
@@ -3979,18 +4019,18 @@ public static class Program
             var cbMelee = new Gameplay.Units.Equipment.Weapon { IsMelee = true };
 
             float cbDmg = 100f;
-            CombatPatches.ReceiveDamagePrefix(cbGarrisoned, ref cbDmg, cbRanged, "Enemy");
+            CombatPatches.ReceiveDamagePrefix(cbGarrisoned, ref cbDmg, cbRanged, "Enemy", out _);
             Check("Stage 27 garrison cover reduces incoming ranged damage",
                   System.Math.Abs(cbDmg - 85f) < 0.01f, "dmg=" + cbDmg);
 
             float cbMeleeDmg = 100f;
-            CombatPatches.ReceiveDamagePrefix(cbGarrisoned, ref cbMeleeDmg, cbMelee, "Enemy");
+            CombatPatches.ReceiveDamagePrefix(cbGarrisoned, ref cbMeleeDmg, cbMelee, "Enemy", out _);
             Check("Stage 27 a melee breach ignores cover",
                   System.Math.Abs(cbMeleeDmg - 100f) < 0.001f, "dmg=" + cbMeleeDmg);
 
             float cbStreetDmg = 100f;
             var cbStreet = new Gameplay.Units.Characters.Character { Enterable = null };
-            CombatPatches.ReceiveDamagePrefix(cbStreet, ref cbStreetDmg, cbRanged, "Enemy");
+            CombatPatches.ReceiveDamagePrefix(cbStreet, ref cbStreetDmg, cbRanged, "Enemy", out _);
             Check("Stage 27 a character in the street has no cover",
                   System.Math.Abs(cbStreetDmg - 100f) < 0.001f, "dmg=" + cbStreetDmg);
 
@@ -8418,6 +8458,7 @@ public static class Program
             FullAuditHordeDiagnosticRegressionTests.Run(Check);
             FullAuditCaptureWorkforceRegressionTests.Run(Check);
             FullAuditStructureRefreshScaleRegressionTests.Run(Check);
+            LootRegressionTests.Run(Check);
             FullAuditNativeHookInstallationRegressionTests.Run(Check);
             FullAuditUnitRosterScaleRegressionTests.Run(Check);
             FullAuditHistoricalUiScaleRegressionTests.Run(Check);
@@ -8434,6 +8475,7 @@ public static class Program
             FullAuditSteamReconnectRegressionTests.Run(Check);
 
             FunctionalStructureAuditRegressionTests.Run(Check);
+            FunctionalCoopAuthorityRegressionTests.Run(Check);
             FunctionalNativeAuditRegressionTests.Run(Check);
             FunctionalGameplayAuditRegressionTests.Run(Check);
             FunctionalInfectionReportRegressionTests.Run(Check);
@@ -8446,6 +8488,8 @@ public static class Program
             GuestJoinLifecycleRegressionTests.Run(Check);
             DecisionRecoveryRegressionTests.Run(Check);
             NightEventsSettlementRegressionTests.Run(Check);
+            FunctionalAuditFixRegressionTests.Run(Check);
+            CombatSettleRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

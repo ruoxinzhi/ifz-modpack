@@ -56,6 +56,7 @@ namespace IFZ.ModPack
         public const byte InspectPerson = 33;
         public const byte GameplayAction = 34;
         public const byte GameplayPlacement = 35;
+        public const byte LootDiscard = 37;
 
         public static NetMessage EncInspectPerson(string personId, ushort command)
         { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(InspectPerson).Text(personId).Build()); }
@@ -68,6 +69,12 @@ namespace IFZ.ModPack
             return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(GameplayPlacement)
                 .U8(action).I32(handle).I32(NetFixed.FromMeters(position.x))
                 .I32(NetFixed.FromMeters(position.y)).I32(NetFixed.FromMeters(position.z)).Build());
+        }
+
+        public static NetMessage EncLootDiscard(string target, string person, string resource, float amount, ushort command)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(LootDiscard)
+                .Text(target ?? "").Text(person ?? "").Text(resource ?? "").F32(amount).Build());
         }
 
         public static NetMessage EncGameplayPlacementCancel(int handle, ushort command)
@@ -111,8 +118,8 @@ namespace IFZ.ModPack
         {
             return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(SquadIntent)
                 .U8(intent.Kind).I32(intent.Handle).I32(intent.TargetHandle).Text(intent.StructureKey)
-                .I32(NetFixed.FromMeters(intent.X)).I32(NetFixed.FromMeters(intent.Z))
-                .Bool(intent.Queued).Build());
+                .I32(NetFixed.FromMeters(intent.X)).F32(intent.Y).I32(NetFixed.FromMeters(intent.Z))
+                .F32(intent.Radius).Text(intent.Weapon ?? "").Bool(intent.Queued).Build());
         }
 
         /// <summary>Which command a payload carries (the header is cmdId + kind).</summary>
@@ -1062,6 +1069,7 @@ namespace IFZ.ModPack
             public Func<string, float, float, string, float, bool, float, float, string> ClaimGeometry;
             public Func<byte, string> SetTimeSpeed;
             public Func<NetOrders.Intent, string> SquadIntent;
+            public Func<string, string, string, float, string> LootDiscard;
             /// <summary>Queue a native squad training at the barracks near a point.</summary>
             public Func<float, float, string, int, int, int[], string> Recruit;
             /// <summary>Same, with the training flag (1/0, or -1 when the guest did not send it).</summary>
@@ -1148,6 +1156,18 @@ namespace IFZ.ModPack
                                 return EncResult(id, false, "人物身份无效。");
                             bool allowed = env.CanInspectPerson != null && env.CanInspectPerson(person);
                             return EncResult(id, allowed, allowed ? "人物状态已发送。" : "只能查看自己基地里仍在的居民。");
+                        }
+                    case LootDiscard:
+                        {
+                            string target = r.Text(), person = r.Text(), resource = r.Text();
+                            float amount = r.F32();
+                            if (target.Length > 256 || person.Length > 128 || resource.Length == 0 || resource.Length > 128
+                                || target.Length == 0 && person.Length == 0 || r.HasMore()
+                                || float.IsNaN(amount) || float.IsInfinity(amount) || amount <= 0f || amount > 10000f)
+                                return EncResult(id, false, "无效的丢弃请求");
+                            if (env.LootDiscard == null) return EncResult(id, false, "丢弃通道尚未就绪");
+                            string refusal = env.LootDiscard(target, person, resource, amount);
+                            return EncResult(id, refusal == null, refusal ?? "丢弃已同步。");
                         }
                     case GameplayAction:
                         {
@@ -1243,11 +1263,16 @@ namespace IFZ.ModPack
                         {
                             var intent = new NetOrders.Intent { Kind = r.U8(), Handle = r.I32(),
                                 TargetHandle = r.I32(), StructureKey = r.Text(),
-                                X = ClampWorld(NetFixed.ToMeters(r.I32())), Z = ClampWorld(NetFixed.ToMeters(r.I32())),
+                    X = ClampWorld(NetFixed.ToMeters(r.I32())), Y = r.F32(),
+                    Z = ClampWorld(NetFixed.ToMeters(r.I32())), Radius = r.F32(), Weapon = r.Text(),
                                 Queued = r.Bool() };
                             string wrong = NotMine(intent.Handle);
                             if (wrong != null) return EncResult(id, false, wrong);
-                            if (intent.Kind < NetOrders.Enter || intent.Kind > NetOrders.ReturnHome)
+                if (intent.Kind < NetOrders.Enter || intent.Kind > NetOrders.AttackOnGround
+                    || intent.StructureKey.Length > 512 || intent.Weapon.Length > 128
+                    || float.IsNaN(intent.Y) || float.IsInfinity(intent.Y)
+                    || float.IsNaN(intent.Radius) || float.IsInfinity(intent.Radius)
+                    || intent.Radius < 0f || intent.Radius > 10000f)
                                 return EncResult(id, false, "无效的小队指令");
                             if (env.SquadIntent == null) return EncResult(id, false, "小队操作通道未就绪");
                             string refusal = env.SquadIntent(intent);

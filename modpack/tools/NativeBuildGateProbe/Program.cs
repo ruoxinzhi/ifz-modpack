@@ -268,6 +268,17 @@ internal static class Program
     private static void VerifyNativeConstruction(Assembly game)
     {
         string[][] methods = {
+            new[] { "Gameplay.ResourceDetection", "OnTriggerEnter", "System.Void", "UnityEngine.Collider" },
+            new[] { "Gameplay.Scavenge.ScavengeHandler", "Execute", "System.Void" },
+            new[] { "Gameplay.Scavenge.ScavengeHandler", "EnablePointerScavengeMode", "System.Void", "System.Single" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.AreaWorkSystem.AreaScavengeCursor", "FinishSortJob", "System.Void" },
+            new[] { "Gameplay.GameResources.ResourcesController", "Create", "Gameplay.GameResources.Resource", "Gameplay.GameResources.ResourceCrate", "UnityEngine.Vector3", "System.Boolean", "System.Single", "System.Single" },
+            new[] { "Gameplay.GameResources.ResourcesContainer", "InvokeResourcesUpdated", "System.Void" },
+            new[] { "UI.SquadLabel", "SetScavengingProgress", "System.Void", "System.Single" },
+            new[] { "UI.InfoPanels.SquadPanelInfo", "UpdateHeader", "System.Void" },
+            new[] { "UI.InfoPanels.SquadPanelInfo", "UpdateScavengeProgress", "System.Void", "System.Single" },
+            new[] { "Gameplay.Units.Player.PlayerGroupStatusHandler", "GetPlayerGroupStatus", "Gameplay.Units.Player.PlayerGroupStatus" },
+            new[] { "Controllers.HqController", "OnStructureStateChanged", "System.Void", "Gameplay.Rebuilding.Structure" },
             new[] { "Gameplay.GameResources.ResourcesContainer", "ForceAddResource", "System.Void", "Gameplay.GameResources.ResourceID", "System.Single", "Gameplay.GameResources.ResourceAddReason" },
             new[] { "Gameplay.Units.Workers.WorkSystem.Works.ExtraAdaptationWork", "SetStartPartialValue", "System.Void", "System.Single" },
             new[] { "Gameplay.Units.Workers.WorkSystem.Works.ExtraAdaptationWork", "SetStartHealthDiff", "System.Void", "System.Single" },

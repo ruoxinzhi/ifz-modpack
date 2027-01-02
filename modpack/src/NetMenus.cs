@@ -1382,6 +1382,8 @@ namespace IFZ.ModPack
                 Button(panel, hosting ? "重建总部" : hasHq ? "迁移总部" : "选择总部", -289, 3, 186, 40, ClaimBase);
             else
                 Text(panel, "本局存档由你保存。", 14, -174, 3, 416, 40, "Left");
+            if (!hosting && hasHq)
+                Text(panel, "迁移后，原总部改为仓库。", 14, -75, 3, 204, 40, "Left");
 
             Heading(panel, "全房任务", 17, -174, -61, 416, 32);
             Rule(panel, -174, -82, 416);

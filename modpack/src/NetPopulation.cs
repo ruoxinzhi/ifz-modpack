@@ -53,6 +53,11 @@ namespace IFZ.ModPack
             if (priorityChange != null)
                 Harmony.Patch(priorityChange, new HarmonyMethod(typeof(NetPopulation).GetMethod("WorkPriorityChangePrefix")),
                     null, null, new HarmonyMethod(typeof(NetPopulation).GetMethod("WorkPriorityChangeFinalizer")));
+            MethodInfo replaceMissing = workController == null ? null : workController.GetMethod("ReplaceMissingWorker", Instance);
+            if (replaceMissing != null)
+                Harmony.Patch(replaceMissing, new HarmonyMethod(typeof(NetPopulation).GetMethod("ReplaceMissingWorkerPrefix")), null);
+            else
+                ModPackLog.Warn("worker replacement guard unavailable: ReplaceMissingWorker");
             count += Hook("Gameplay.Units.Player.Workers.WorkSystem.WorkBase", "AddWorker", "AssignmentPrefix");
             count += Hook("Gameplay.Buildings.HouseAssigner", "AssignHouse", "HousePrefix");
             count += Hook("Gameplay.Buildings.HouseRequest", "AssignFoundHouse", "HouseRequestPrefix");
@@ -227,7 +232,7 @@ namespace IFZ.ModPack
             string owner = OwnerOf(person);
             object assigner = GameBridge.Member(__instance, "_houseAssigner");
             IEnumerable houses = GameBridge.Member(assigner, "Houses") as IEnumerable;
-            object best = HomeOf(owner); float distance = float.MaxValue;
+            object best = HomeOf(owner); float distance = float.MaxValue; int bestTier = int.MaxValue;
             Vector3 position = Position(person);
             if (houses != null)
                 foreach (object house in houses)
@@ -237,10 +242,19 @@ namespace IFZ.ModPack
                     object current = GameBridge.Member(GameBridge.Member(person, "HouseData"), "House");
                     if (!ReferenceEquals(current, house) && (available == null || !(bool)available.Invoke(house, null))) continue;
                     Vector3 p = Position(house); float d = (p.x-position.x)*(p.x-position.x)+(p.z-position.z)*(p.z-position.z);
-                    if (d < distance) { distance = d; best = house; }
+                    // Native JobHouseData sorts level-1 housing last and compares distance only
+                    // inside a level; a nearer basic house must not win over a better one.
+                    int tier = HouseTier(house);
+                    if (tier < bestTier || tier == bestTier && d < distance) { bestTier = tier; distance = d; best = house; }
                 }
             SetHouse(person, best);
             return false;
+        }
+
+        private static int HouseTier(object house)
+        {
+            object level = GameBridge.Member(GameBridge.Member(house, "Draft"), "HousePriority");
+            return level is int && (int)level > 1 ? 0 : 1;
         }
 
         public static object[] SelectRecruitWorkers(IEnumerable workers, int count, string owner)
@@ -306,10 +320,40 @@ namespace IFZ.ModPack
                 {
                     if (OwnerOf(person) != owner) continue;
                     Vector3 p = Position(person); float d = (p.x-point.x)*(p.x-point.x)+(p.z-point.z)*(p.z-point.z);
+                    // Native GetClosestAvailableWorker pushes tired workers 100 m back so a
+                    // rested worker is preferred; keep that for every owner's own roster.
+                    if (IsTired(person)) d += 10000f;
                     if (d < distance) { distance = d; best = person; }
                 }
             MethodInfo add = __0 == null ? null : __0.GetType().GetMethod("AddWorker", Instance);
             if (best != null && add != null) add.Invoke(__0, new[] { best });
+            return false;
+        }
+
+        private static bool IsTired(object person)
+        {
+            object tired = GameBridge.Member(person, "IsTired");
+            return tired is bool && (bool)tired;
+        }
+
+        /// <summary>
+        /// A death must refill its own owner's post even when another base has idle workers:
+        /// the native path would see them, assign nobody and skip the realign.
+        /// </summary>
+        public static bool ReplaceMissingWorkerPrefix(object __instance, object __0)
+        {
+            if (GameplayPersistence.RestoringNativeWorkforce) return true;
+            if (!Enabled()) return true;
+            if (IsGuest()) return false;
+            if (_realigning > 0) return true;
+            string owner = WorkOwner(__0);
+            IEnumerable available = GameBridge.Member(__instance, "AvailableWorkers") as IEnumerable;
+            if (available != null)
+                foreach (object person in available)
+                    if (person != null && OwnerOf(person) == owner) return true;
+            object manager = GameBridge.Member(__instance, "_worksPriorityManager");
+            if (manager == null) return true;
+            RealignPrefix(manager);
             return false;
         }
 
@@ -363,9 +407,59 @@ namespace IFZ.ModPack
                     saved.Add(new object[] { group, stockrooms, stockrooms.GetValue(group) });
                     stockrooms.SetValue(group, purse);
                 }
+                // GetClosestWorker reads the manager's own stockrooms, not the groups':
+                // it decides per owner whether a worker carrying a crate may be moved.
+                FieldInfo managerStock = manager.GetType().GetField("_stockroomsController", Instance);
+                if (managerStock != null)
+                {
+                    object purse = NetEconomy.PurseFor(owner);
+                    if (purse == null) throw new InvalidOperationException("Priority stockrooms unavailable");
+                    saved.Add(new object[] { manager, managerStock, managerStock.GetValue(manager) });
+                    managerStock.SetValue(manager, purse);
+                }
                 return saved;
             }
-            catch { PriorityFinalizer(null, saved); throw; }
+            catch { RestoreScope(saved); throw; }
+        }
+
+        private sealed class Scope
+        {
+            public string Owner;
+            public List<object[]> Saved;      // state before this scope
+            public List<object[]> Filtered;   // state this scope installed
+            public List<object[]> Restore;    // state to reinstate when it ends
+        }
+
+        private static readonly List<Scope> ActiveScopes = new List<Scope>();
+
+        private static void RestoreScope(List<object[]> saved)
+        {
+            if (saved == null) return;
+            for (int i = saved.Count - 1; i >= 0; i--)
+            { object[] value = saved[i]; ((FieldInfo)value[1]).SetValue(value[0], value[2]); }
+        }
+
+        private static List<object[]> CaptureFields(List<object[]> entries)
+        {
+            var captured = new List<object[]>(entries.Count);
+            foreach (object[] value in entries)
+                captured.Add(new object[] { value[0], value[1], ((FieldInfo)value[1]).GetValue(value[0]) });
+            return captured;
+        }
+
+        private static List<object[]> EnterScope(object manager, string owner)
+        {
+            Scope outer = ActiveScopes.Count == 0 ? null : ActiveScopes[ActiveScopes.Count - 1];
+            bool lifted = outer != null && !string.Equals(outer.Owner, owner, StringComparison.Ordinal);
+            // A lookup for another owner inside a scoped realign must see that owner's works
+            // again, or its pending workers are consumed against the outer filter and lost.
+            if (lifted) RestoreScope(outer.Saved);
+            List<object[]> saved;
+            try { saved = ScopePriorities(manager, owner); }
+            catch { if (lifted) RestoreScope(outer.Filtered); throw; }
+            var scope = new Scope { Owner = owner, Saved = saved, Filtered = CaptureFields(saved), Restore = lifted ? outer.Filtered : saved };
+            ActiveScopes.Add(scope);
+            return saved;
         }
 
         public static bool PriorityPrefix(object __instance, object[] __args, out List<object[]> __state)
@@ -374,15 +468,22 @@ namespace IFZ.ModPack
             if (!Enabled()) return true;
             if (IsGuest()) return false;
             string owner = __args != null && __args.Length > 0 ? OwnerOf(__args[0]) : _selectionOwner ?? Host;
-            __state = ScopePriorities(__instance, owner);
+            __state = EnterScope(__instance, owner);
             return true;
         }
 
         public static Exception PriorityFinalizer(Exception __exception, List<object[]> __state)
         {
             if (__state != null)
-                for (int i = __state.Count-1; i >= 0; i--)
-                { object[] value = __state[i]; ((FieldInfo)value[1]).SetValue(value[0], value[2]); }
+            {
+                Scope top = ActiveScopes.Count == 0 ? null : ActiveScopes[ActiveScopes.Count - 1];
+                if (top != null && ReferenceEquals(top.Saved, __state))
+                {
+                    ActiveScopes.RemoveAt(ActiveScopes.Count - 1);
+                    RestoreScope(top.Restore);
+                }
+                else RestoreScope(__state);
+            }
             return __exception;
         }
 
@@ -403,7 +504,7 @@ namespace IFZ.ModPack
             MethodInfo method = __instance.GetType().GetMethod("RealignWorkers", Instance);
             foreach (string owner in owners)
             {
-                List<object[]> saved = ScopePriorities(__instance, owner);
+                List<object[]> saved = EnterScope(__instance, owner);
                 _realigning++;
                 try { method.Invoke(__instance, null); }
                 finally { _realigning--; PriorityFinalizer(null, saved); }
@@ -496,7 +597,7 @@ namespace IFZ.ModPack
             MethodInfo take = controller == null ? null : controller.GetType().GetMethod("GetWorkerForSquad", Instance);
             object priorities = GameBridge.Member(controller, "_worksPriorityManager");
             if (take == null || priorities == null) return chosen.ToArray();
-            List<object[]> scoped = ScopePriorities(priorities, owner);
+            List<object[]> scoped = EnterScope(priorities, owner);
             string previous = _selectionOwner; _selectionOwner = owner;
             try
             {
@@ -832,6 +933,8 @@ namespace IFZ.ModPack
         {
             OwnershipRevision = unchecked(OwnershipRevision + 1);
             People.Clear(); Seeds.Clear(); Homes.Clear(); ConsumerOwners.Clear();
-            _creatingOwner = _selectionOwner = null; _creatingSeed = null; _realigning = 0; }
+            _creatingOwner = _selectionOwner = null; _creatingSeed = null; _realigning = 0;
+            ActiveScopes.Clear();
+        }
     }
 }

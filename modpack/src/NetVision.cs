@@ -826,6 +826,8 @@ namespace IFZ.ModPack
         internal static NetMessage FilterFor(string owner, NetMessage message, bool skipEmptyDeltas, UnitBroadcast units = null)
         {
             if (message == null) return null;
+            if (message.Type == NetMsg.LootState)
+                return !string.IsNullOrEmpty(owner) && message.Recipient == owner ? message : null;
             if (_active == null) return message.Type == NetMsg.PowerState ? null : message;
             if (!ScopedWorldMessage(message.Type) && message.Type != NetMsg.Roster) return message;
             if (string.IsNullOrEmpty(owner)) return null;

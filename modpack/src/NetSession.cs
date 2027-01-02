@@ -1329,6 +1329,7 @@ namespace IFZ.ModPack
                 case NetMsg.AreaWorkState:
                 case NetMsg.VehicleState:
                 case NetMsg.ConstructionState:
+                case NetMsg.LootState:
                 case NetMsg.PowerState:
                     {
                         Action<NetMessage> h = OnNativeTaskState;

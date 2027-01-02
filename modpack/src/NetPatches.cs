@@ -630,6 +630,12 @@ namespace IFZ.ModPack
             NetConstructionOrders.Publish = NetRoom.Broadcast;
             NetConstructionOrders.Say = PushNotice;
             NetConstructionOrders.Install();
+            NetLoot.SendDiscard = delegate(string target, string person, string resource, float amount)
+            {
+                return Issue(NetCmd.EncLootDiscard(target, person, resource, amount, NextId()));
+            };
+            NetLoot.Say = PushNotice;
+            NetLoot.Install();
             NetPower.Active = delegate { return SessionActive; };
             NetPower.GuestMode = delegate { return _sessionActiveGuest; };
             NetPower.CanSend = delegate { return GuestCommandsReady && _pendingOrders.Count < MaxPendingOrders; };
@@ -1244,6 +1250,7 @@ namespace IFZ.ModPack
             TryTransportCleanup("area work hooks", NetAreaWorks.RemoveAll);
             TryTransportCleanup("vehicle repair hooks", NetVehicleRepairs.RemoveAll);
             TryTransportCleanup("construction order hooks", NetConstructionOrders.RemoveAll);
+            TryTransportCleanup("loot hooks", NetLoot.RemoveAll);
             TryTransportCleanup("power hooks", NetPower.RemoveAll);
             NetMenus.SessionActive = null;
             NetMenus.ConnectionPending = null;
@@ -1861,6 +1868,7 @@ namespace IFZ.ModPack
             NetAreaWorks.Tick();
             NetVehicleRepairs.Tick();
             NetConstructionOrders.Tick();
+            if (_hosting) NetLoot.Tick(Time.unscaledTime);
             NetPower.Tick();
             if (NetView.HudRefreshDue(Time.unscaledDeltaTime)) RefreshHud();
         }
@@ -2097,7 +2105,7 @@ namespace IFZ.ModPack
                 || kind == NetCmd.Gift || kind == NetCmd.TruceSeat || kind == NetCmd.OfferAlliance
                 || kind == NetCmd.AcceptAlliance || kind == NetCmd.LeaveAlliance || kind == NetCmd.RecallConvoy
                 || kind == NetCmd.GameplayAction || kind == NetCmd.GameplayPlacement
-                || kind == NetCmd.FactionDecision || kind == NetCmd.InspectPerson;
+                || kind == NetCmd.FactionDecision || kind == NetCmd.InspectPerson || kind == NetCmd.LootDiscard;
         }
 
         private static bool SameCommand(byte[] left, byte[] right)
@@ -2262,6 +2270,7 @@ namespace IFZ.ModPack
                 case NetCmd.FactionDecision: return "已答复居民诉求。";
                 case NetCmd.GameplayAction: return "基地操作已处理。";
                 case NetCmd.GameplayPlacement: return "地图放置命令已提交。";
+                case NetCmd.LootDiscard: return "丢弃请求已提交，等待房主同步库存。";
                 case NetCmd.Gift: return NetRegions.Friendly(r.Text()) + "已送出。";
                 default: return null;
             }
@@ -4323,6 +4332,7 @@ namespace IFZ.ModPack
             NetPredict.Reset(); NetView.Reset(); NetMenus.Close();
             NetStructureOrders.Reset();
             NetConstructionOrders.Reset();
+            NetLoot.Reset();
             NetPower.ResetTransport();
             NetAreaWorks.ResetTransport();
             NetVehicleRepairs.ResetTransport();
@@ -4683,6 +4693,7 @@ namespace IFZ.ModPack
                     _joinWorldId = s.WorldId; _joinRoomId = s.RoomId;
                     if (NetMenuConfig.IsRelayCode(s.RelayCode)) _joinRelayCode = s.RelayCode;
                     NetHeadquarters.Reset();
+                    NetLoot.Reset();
                     _guestReadySent = false;
                     // Welcome carried our seat id; without it every attribution on this
                     // machine would fall back to "guest" and three players would collide.
@@ -4773,6 +4784,8 @@ namespace IFZ.ModPack
                 if (message.Type == NetMsg.AreaWorkState) NetAreaWorks.Receive(message.Payload);
                 else if (message.Type == NetMsg.VehicleState) NetVehicleRepairs.Receive(message);
                 else if (message.Type == NetMsg.ConstructionState) NetConstructionOrders.Receive(message);
+                else if (message.Type == NetMsg.LootState && s.WorldSynchronized)
+                    NetLoot.Receive(message, _mySeat, GameBridge.Resolve("Gameplay.GameResources.ResourcesController"));
                 else if (message.Type == NetMsg.PowerState) NetPower.Receive(message);
             };
             s.OnTradeState += delegate(NetMessage message)
@@ -5842,6 +5855,7 @@ namespace IFZ.ModPack
                 Coop = CoopEnv(),
                 SetTimeSpeed = NetClock.ApplyRequest,
                 SquadIntent = NetOrders.ExecuteIntent,
+                LootDiscard = NetLoot.ExecuteDiscard,
                 ClaimBase = delegate(float cx, float cz, string owner, float partial)
                 {
                     return NetBasesPatches.ClaimAt(cx, cz, owner, partial);

@@ -186,6 +186,45 @@ namespace IFZ.ModPack
             if (target != null) Active.Remove(target);
         }
 
+        /// <summary>Open stacks as (dps, seconds left), newest first, for the save sidecar.</summary>
+        public static void Snapshot(object target, float now, List<float> dps, List<float> remaining)
+        {
+            if (target == null || dps == null || remaining == null) return;
+            Wound wound;
+            if (!Active.TryGetValue(target, out wound)) return;
+            for (var stack = wound; stack != null; stack = stack.Earlier)
+            {
+                float left = stack.Until - now;
+                if (left <= 0f || stack.Dps <= 0f) continue;
+                dps.Add(stack.Dps);
+                remaining.Add(left);
+            }
+        }
+
+        /// <summary>
+        /// Rebuilds a saved stack chain. The bleed clock restarts at <paramref name="now"/>, so
+        /// a load never charges for the time the game was closed.
+        /// </summary>
+        public static void Restore(object target, IList<float> dps, IList<float> remaining, float now)
+        {
+            if (target == null || dps == null || remaining == null) return;
+            Active.Remove(target);
+            int count = Math.Min(dps.Count, remaining.Count);
+            Wound earlier = null;
+            int stacks = 0;
+            for (int i = count - 1; i >= 0; i--)          // oldest first, so Earlier links the chain
+            {
+                if (dps[i] <= 0f || remaining[i] <= 0f) continue;
+                stacks++;
+                earlier = new Wound
+                {
+                    Dps = dps[i], From = now, Until = now + remaining[i],
+                    Stacks = stacks, Earlier = earlier
+                };
+            }
+            if (earlier != null) Active[target] = earlier;
+        }
+
         public static void Clear()
         {
             Active.Clear();
@@ -241,6 +280,28 @@ namespace IFZ.ModPack
             Pending.Remove(target);
         }
 
+        /// <summary>Pending suppressed attack ticks, without consuming one.</summary>
+        public static int Peek(object target)
+        {
+            if (target == null) return 0;
+            if (!Pending.TryGetValue(target, out var left) || left == null) return 0;
+            return left.Value > 0 ? left.Value : 0;
+        }
+
+        /// <summary>Restores a saved stagger without counting it as a new one.</summary>
+        public static void Restore(object target, int attacks)
+        {
+            if (target == null || attacks <= 0) return;
+            if (!Pending.TryGetValue(target, out var current))
+            {
+                current = new StrongBox<int>();
+                Pending.Add(target, current);
+                if (Tracked.Count >= _nextSweep) Compact();
+                Tracked.Add(new WeakReference(current));
+            }
+            current.Value = attacks;
+        }
+
         public static void Clear()
         {
             Pending = new ConditionalWeakTable<object, StrongBox<int>>();
@@ -279,6 +340,25 @@ namespace IFZ.ModPack
             return false;
         }
 
+        /// <summary>Shots spent in the current magazine and the absolute end of the pause.</summary>
+        public static void Peek(object handler, out int shots, out float until)
+        {
+            shots = 0;
+            until = 0f;
+            if (handler == null) return;
+            if (!Magazines.TryGetValue(handler, out var state) || state == null) return;
+            shots = state.Shots;
+            until = state.Until;
+        }
+
+        public static void Restore(object handler, int shots, float until)
+        {
+            if (handler == null) return;
+            var state = Magazines.GetOrCreateValue(handler);
+            state.Shots = shots < 0 ? 0 : shots;
+            state.Until = until;
+        }
+
         public static void Clear()
         {
             Magazines = new ConditionalWeakTable<object, Magazine>();
@@ -307,6 +387,37 @@ namespace IFZ.ModPack
             return true;
         }
 
+        /// <summary>
+        /// Gives the cooldown back when the blow never reached the soldier: armour and a
+        /// protector both end the native settlement without any HP loss.
+        /// </summary>
+        public static void Refund(object target)
+        {
+            if (target == null) return;
+            StrongBox<float> used;
+            bool had = UsedAt.TryGetValue(target, out used);
+            UsedAt.Remove(target);
+            if (had && _total > 0) _total--;
+        }
+
+        /// <summary>Seconds until the next save is available; 0 when it is ready.</summary>
+        public static float Remaining(object target, float now, float cooldownSeconds)
+        {
+            if (target == null) return 0f;
+            StrongBox<float> used;
+            if (!UsedAt.TryGetValue(target, out used)) return 0f;
+            float left = used.Value + cooldownSeconds - now;
+            return left > 0f ? left : 0f;
+        }
+
+        /// <summary>Restores a saved cooldown as if the save had happened that long ago.</summary>
+        public static void Restore(object target, float usedAt)
+        {
+            if (target == null) return;
+            UsedAt.Remove(target);
+            UsedAt.Add(target, new StrongBox<float>(usedAt));
+        }
+
         public static void Clear()
         {
             UsedAt = new ConditionalWeakTable<object, StrongBox<float>>();
@@ -332,6 +443,7 @@ namespace IFZ.ModPack
         private static MethodInfo _subtractHp;
         private static MethodInfo _setHp;
         private static MethodInfo _invokeOnDead;
+        private static MethodInfo _selectWeapon;
         private static PropertyInfo _hp;
         private static PropertyInfo _maxHp;
         private static Func<object, float> _readHp;
@@ -394,6 +506,7 @@ namespace IFZ.ModPack
             _maxHp = health.GetProperty("MaxHp", BindingFlags.Public | BindingFlags.Instance);
             _readHp = null;
             _writeHp = null;
+            _selectWeapon = ResolveSelectWeapon(fightHandler);
             if (_hp != null && _setHp != null)
             {
                 try
@@ -455,7 +568,9 @@ namespace IFZ.ModPack
             if ((section.LastStand || section.CoverDamageReduction > 0f) && receiveDamage != null)
             {
                 Harmony.Patch(receiveDamage, new HarmonyMethod(
-                    typeof(CombatPatches).GetMethod("ReceiveDamagePrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                        typeof(CombatPatches).GetMethod("ReceiveDamagePrefix", BindingFlags.Public | BindingFlags.Static)),
+                    null, null, new HarmonyMethod(
+                        typeof(CombatPatches).GetMethod("ReceiveDamageFinalizer", BindingFlags.Public | BindingFlags.Static)));
                 applied++;
             }
 
@@ -488,6 +603,7 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("combat unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+            _selectWeapon = null;
             ResetSession();
         }
 
@@ -626,7 +742,7 @@ namespace IFZ.ModPack
             return true;
         }
 
-        public static bool CanAttackThisFramePrefix(object __instance, object target)
+        public static bool CanAttackThisFramePrefix(object __instance, object target, object weapon = null)
         {
             if (!NetPatches.WorldAuthority) return true;
             try
@@ -646,10 +762,64 @@ namespace IFZ.ModPack
             try
             {
                 if (!IsReloading(__instance)) return true;
+                // A magazine pause belongs to the firearm that emptied it. The native attack
+                // picks its weapon by reach only after this gate, so a soldier holding a knife
+                // must not be silenced by a rifle reload.
+                object toUse = WeaponFor(__instance, target, weapon);
+                if (toUse != null && IsMeleeWeapon(toUse)) return true;
                 ModPackLog.VerboseInfo("still reloading, attack skipped");
                 return false;
             }
             catch (Exception) { return true; }
+        }
+
+        /// <summary>
+        /// The weapon the native attack would use: the explicit one when the caller passed it
+        /// (AttackOnGround), otherwise the game's own reach selector, otherwise the equipped
+        /// weapon. Null means "unknown", which keeps the magazine gate closed.
+        /// </summary>
+        private static object WeaponFor(object handler, object target, object weapon)
+        {
+            if (weapon != null) return weapon;
+            object character = CharacterOf(handler);
+            if (character == null) return null;
+            if (_selectWeapon != null && target != null)
+            {
+                try
+                {
+                    object position = Member(target, "Position");
+                    if (position != null)
+                    {
+                        ParameterInfo[] parameters = _selectWeapon.GetParameters();
+                        object[] args = new object[parameters.Length];
+                        args[0] = position;
+                        for (int i = 1; i < parameters.Length; i++)
+                            args[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue
+                                : (parameters[i].ParameterType.IsValueType
+                                    ? Activator.CreateInstance(parameters[i].ParameterType) : null);
+                        object selected = _selectWeapon.Invoke(handler, args);
+                        if (selected != null) return selected;
+                    }
+                }
+                catch (Exception e) { ModPackLog.VerboseInfo("reload weapon resolve: " + e.Message); }
+            }
+            return Member(character, "Weapon");
+        }
+
+        private static MethodInfo ResolveSelectWeapon(Type fightHandler)
+        {
+            if (fightHandler == null) return null;
+            try
+            {
+                foreach (MethodInfo candidate in fightHandler.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance))
+                {
+                    if (candidate.Name != "SelectWeaponToUseByReach") continue;
+                    if (candidate.GetParameters().Length < 1) continue;
+                    return candidate;
+                }
+            }
+            catch (Exception e) { ModPackLog.Warn("reload weapon selector unavailable: " + e.Message); }
+            return null;
         }
 
         public static void TryRemoveAmmoPostfix(object __instance, object weapon)
@@ -670,9 +840,15 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.VerboseInfo("reload hook: " + e.Message); }
         }
 
-        /// <summary>Character.ReceiveDamage: one fatal blow per cooldown leaves 1 hp.</summary>
-        public static bool ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith, object reason, object[] __args = null)
+        /// <summary>
+        /// Character.ReceiveDamage: one fatal blow per cooldown leaves 1 hp. The cooldown is
+        /// only spent when the blow really lands - the finalizer refunds it when armour or a
+        /// protector ends the native settlement without any HP loss.
+        /// </summary>
+        public static bool ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith, object reason,
+                                               out object[] __state, object[] __args = null)
         {
+            __state = null;
             CombatSection s = _s;
             if (!_applied || s == null || !NetPatches.WorldAuthority
                 || __instance == null || dmg <= 0f) return true;
@@ -700,12 +876,40 @@ namespace IFZ.ModPack
                 float hp = ReadHp(health);
                 if (hp <= 0f || dmg < hp) return true;                    // not fatal
                 if (!LastStand.TryUse(health, GameBridge.Now, s.LastStandCooldownHours * GameBridge.HourSeconds)) return true;
-                dmg = CombatMath.LastStandDamage(dmg, hp);
-                Saves++;
-                ModPackLog.Info("last stand: soldier survives a fatal blow at 1 hp");
+                float clamped = CombatMath.LastStandDamage(dmg, hp);
+                dmg = clamped;
+                // The clamped damage travels with the state. A soldier already standing at 1 hp
+                // loses nothing because last stand zeroed the blow; that is a save, not a block,
+                // and must not hand the cooldown back.
+                __state = new object[] { health, hp, clamped };
             }
             catch (Exception e) { ModPackLog.VerboseInfo("last-stand hook: " + e.Message); }
             return true;
+        }
+
+        /// <summary>Counts the save only when the soldier really lost HP; otherwise refunds it.</summary>
+        public static void ReceiveDamageFinalizer(object __instance, object[] __state)
+        {
+            if (__state == null) return;
+            try
+            {
+                object health = __state[0];
+                float before = (float)__state[1];
+                // Unknown clamp (state written by an older build) is treated as "the blow could
+                // still have landed", so only a proven zeroed blow counts without an HP loss.
+                float clamped = __state.Length > 2 ? (float)__state[2] : float.MaxValue;
+                if (ReadHp(health) < before || clamped <= 0f)
+                {
+                    Saves++;
+                    ModPackLog.Info("last stand: soldier survives a fatal blow at 1 hp");
+                }
+                else
+                {
+                    LastStand.Refund(health);
+                    ModPackLog.VerboseInfo("last stand refunded: the blow never reached the soldier");
+                }
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("last-stand settle: " + e.Message); }
         }
 
         /// <summary>SwarmSpawner.GetAggroPoints: hordes grow as the colony gets older.</summary>
@@ -807,6 +1011,71 @@ namespace IFZ.ModPack
         {
             WoundSystem.Remove(health);
             Suppression.Remove(health);
+        }
+
+        /// <summary>
+        /// Wounds, staggers, magazine state and the last-stand cooldown of the player's own
+        /// people. Without it a reload wipes a bleeding wound and hands back a spent last stand.
+        /// </summary>
+        internal static CombatProgress Capture(float now)
+        {
+            var data = new CombatProgress();
+            CombatSection s = _s;
+            if (!_applied || s == null) return data;
+            float cooldown = s.LastStandCooldownHours * GameBridge.HourSeconds;
+            List<object> citizens = GameBridge.PlayerCitizens();
+            for (int i = 0; i < citizens.Count; i++)
+            {
+                object character = citizens[i];
+                object health = GameBridge.HealthOf(character);
+                if (health == null) continue;
+                string id = GameplayPersistence.CharacterId(character);
+                if (id == null || !GameplayPersistence.LiveCharacter(character, health)) continue;
+                var entry = new CombatProgressEntry { Id = id };
+                if (s.Bleeding) WoundSystem.Snapshot(health, now, entry.WoundDps, entry.WoundRemaining);
+                if (s.Suppression)
+                {
+                    entry.Stagger = Suppression.Peek(health);
+                    if (entry.Stagger <= 0) entry.Stagger = Suppression.Peek(character);
+                }
+                if (s.ReloadPacing)
+                {
+                    int shots;
+                    float until;
+                    ReloadPacing.Peek(Member(character, "FightModule"), out shots, out until);
+                    entry.MagazineShots = shots;
+                    entry.ReloadRemaining = until > now ? until - now : 0f;
+                }
+                if (s.LastStand) entry.LastStandRemaining = LastStand.Remaining(health, now, cooldown);
+                if (entry.WoundDps.Count == 0 && entry.Stagger <= 0 && entry.MagazineShots <= 0
+                    && entry.ReloadRemaining <= 0f && entry.LastStandRemaining <= 0f) continue;
+                data.People.Add(entry);
+            }
+            return data;
+        }
+
+        internal static void Restore(CombatProgress data, IDictionary<string, object> people, float now)
+        {
+            ResetSession();
+            CombatSection s = _s;
+            if (!_applied || s == null || data == null || data.People == null || people == null) return;
+            float cooldown = s.LastStandCooldownHours * GameBridge.HourSeconds;
+            for (int i = 0; i < data.People.Count; i++)
+            {
+                CombatProgressEntry entry = data.People[i];
+                if (entry == null) continue;
+                object character;
+                if (!people.TryGetValue(entry.Id, out character)) continue;
+                object health = GameBridge.HealthOf(character);
+                if (health == null || !GameplayPersistence.LiveCharacter(character, health)) continue;
+                if (s.Bleeding) WoundSystem.Restore(health, entry.WoundDps, entry.WoundRemaining, now);
+                if (s.Suppression && entry.Stagger > 0) Suppression.Restore(health, entry.Stagger);
+                if (s.ReloadPacing && (entry.MagazineShots > 0 || entry.ReloadRemaining > 0f))
+                    ReloadPacing.Restore(Member(character, "FightModule"),
+                        entry.MagazineShots, entry.ReloadRemaining > 0f ? now + entry.ReloadRemaining : 0f);
+                if (s.LastStand && entry.LastStandRemaining > 0f)
+                    LastStand.Restore(health, now - (cooldown - entry.LastStandRemaining));
+            }
         }
 
         public static string StatsLine()

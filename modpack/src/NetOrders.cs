@@ -31,13 +31,16 @@ namespace IFZ.ModPack
     public static class NetOrders
     {
         public const byte Enter = 1, AttackBuilding = 2, AttackGroup = 3, Follow = 4,
-            Disband = 5, ReturnHome = 6;
+            Disband = 5, ReturnHome = 6, AreaEnter = 7, MoveToStructure = 8,
+            Replenish = 9, BoardVehicle = 10, AttackSwarm = 11,
+            AttackVirtualGroup = 12, AttackOnGround = 13;
         public sealed class Intent
         {
             public byte Kind;
             public int Handle, TargetHandle;
             public string StructureKey = "";
-            public float X, Z;
+            public float X, Y, Z, Radius;
+            public string Weapon = "";
             public bool Queued;
         }
         public sealed class GroundMove
@@ -56,6 +59,7 @@ namespace IFZ.ModPack
         private static MethodInfo _giveOrder;
         private static FieldInfo _orderGroup;
         private static int _groundInputDepth;
+        private static int _areaSearchDepth;
         private static int _applied;
         private static int _mirror;
 
@@ -138,6 +142,16 @@ namespace IFZ.ModPack
                     new HarmonyMethod(typeof(NetOrders).GetMethod("GroundOrderPostfix")));
                 applied++;
                 applied++;
+                // Shift-drag queues both kinds directly on OrdersHandlers, bypassing
+                // SquadsController. Let native sorting and disposal run on every peer.
+                var area = ReflectionUtil.FindType("Gameplay.Units.Workers.WorkSystem.AreaWorkSystem.AreaScavengeCursor");
+                var finish = GameBridge.Method(area, "FinishSortJob", 0);
+                if (finish != null)
+                {
+                    Harmony.Patch(finish, new HarmonyMethod(typeof(NetOrders).GetMethod("AreaSearchPrefix")),
+                        null, null, new HarmonyMethod(typeof(NetOrders).GetMethod("AreaSearchFinalizer")));
+                    applied++;
+                }
                 foreach (MethodInfo method in _squadsControllerType.GetMethods(
                     BindingFlags.Public | BindingFlags.Instance))
                 {
@@ -190,6 +204,7 @@ namespace IFZ.ModPack
             _applied = 0;
             _mirror = 0;
             _groundInputDepth = 0;
+            _areaSearchDepth = 0;
             _giveOrder = null;
             _orderGroup = null;
         }
@@ -242,36 +257,157 @@ namespace IFZ.ModPack
             return __exception;
         }
 
+        public static void AreaSearchPrefix(ref bool __state)
+        {
+            __state = _mirror == 0 && IsGuest() && (Active == null || Active());
+            if (__state) _areaSearchDepth++;
+        }
+
+        public static Exception AreaSearchFinalizer(Exception __exception, bool __state)
+        {
+            if (__state && _areaSearchDepth > 0) _areaSearchDepth--;
+            return __exception;
+        }
+
         // Capture the native order after map/slope checks and formation spacing, before
         // its one local execution. Sending the raw click would lose all three decisions.
         public static bool GroundOrderPrefix(object __instance, object order, bool clearOrders,
                                               bool overrideClearByShifting, bool checkLoop, ref GroundMove __state)
         {
             __state = null;
-            if (_groundInputDepth == 0 || _mirror > 0 || !IsGuest()) return true;
-            if (order == null || order.GetType().FullName != "Gameplay.Units.Orders.MoveOrder") return true;
+            bool area = _areaSearchDepth > 0;
+            if (_mirror > 0 || !IsGuest()) return true;
+            if (Active != null && !Active()) return true;
+            if (order == null) return true;
+            string type = order.GetType().FullName;
+            if (type == "Gameplay.Units.Orders.TakeVehicleOrder") return true;
+            if (type == "Gameplay.Units.Orders.MoveOrder"
+                && !area && _groundInputDepth == 0) return true;
             try
             {
                 object group = _orderGroup == null ? null : _orderGroup.GetValue(__instance);
                 if (group == null || CanControl != null && !CanControl(group)) return false;
                 int handle = HandleOf == null ? 0 : HandleOf(group);
-                if (handle == 0 || SendGround == null || !Ready())
-                { Notify("小队的移动通道尚未就绪，请稍后重试"); return false; }
-                object target = GameBridge.Member(order, "Target");
-                object mouse = GameBridge.Member(order, "MouseTarget");
-                if (!(target is UnityEngine.Vector3) || !(mouse is UnityEngine.Vector3)) return false;
-                var point = (UnityEngine.Vector3)target; var click = (UnityEngine.Vector3)mouse;
+                if (handle == 0) { Notify("小队身份尚未同步，请稍后重试"); return false; }
                 bool shift = Convert.ToBoolean(GameBridge.Member(GameBridge.Member(__instance,
                     "_gameKeysController"), "IsShifPressed") ?? false);
-                var move = new GroundMove { Handle = handle,
-                    X = point.x, Y = point.y, Z = point.z,
-                    MouseX = click.x, MouseY = click.y, MouseZ = click.z,
-                    Queued = !clearOrders || overrideClearByShifting && shift,
-                    Offroad = Convert.ToBoolean(GameBridge.Member(order, "DonUseMovePenalty") ?? false),
-                    CheckLoop = checkLoop };
-                if (!SendGround(move)) return false;
-                __state = move;
-                return true;
+                bool queued = !clearOrders || overrideClearByShifting && shift;
+                if (type == "Gameplay.Units.Orders.MoveOrder")
+                {
+                    if (SendGround == null || !Ready())
+                    { Notify("小队的移动通道尚未就绪，请稍后重试"); return false; }
+                    object target = GameBridge.Member(order, "Target");
+                    object mouse = GameBridge.Member(order, "MouseTarget");
+                    if (!(target is UnityEngine.Vector3) || !(mouse is UnityEngine.Vector3)) return false;
+                    var point = (UnityEngine.Vector3)target; var click = (UnityEngine.Vector3)mouse;
+                    var move = new GroundMove
+                    {
+                        Handle = handle, X = point.x, Y = point.y, Z = point.z,
+                        MouseX = click.x, MouseY = click.y, MouseZ = click.z,
+                        Queued = queued,
+                        Offroad = Convert.ToBoolean(GameBridge.Member(order, "DonUseMovePenalty") ?? false),
+                        CheckLoop = checkLoop
+                    };
+                    if (!SendGround(move)) return false;
+                    if (area) return false; // Local prediction would jump past the preceding building order.
+                    __state = move;
+                    return true;
+                }
+                if (SendIntent == null || !Ready()) { Notify("小队指令通道尚未就绪，请稍后重试"); return false; }
+                if (type == "Gameplay.Units.Orders.MoveToBuildingOrder"
+                    || type == "Gameplay.Units.Orders.MoveToConvoyStructureOrder")
+                {
+                    object target = GameBridge.Member(order, "Building")
+                        ?? GameBridge.Member(order, "ConvoyStructure");
+                    string key = NetHeadquarters.Key(target);
+                    if (string.IsNullOrEmpty(key)) { Notify("目标建筑尚未同步，请稍后重试"); return false; }
+                    object point = GameBridge.Member(order, "MoveToPosition")
+                        ?? GameBridge.Member(order, "ClickPosition");
+                    byte kind = area ? AreaEnter : point is UnityEngine.Vector3 ? Enter : MoveToStructure;
+                    var intent = new Intent { Kind = kind, Handle = handle, StructureKey = key, Queued = queued };
+                    if (!area && point is UnityEngine.Vector3)
+                    {
+                        var at = (UnityEngine.Vector3)point;
+                        intent.X = at.x; intent.Y = at.y; intent.Z = at.z;
+                    }
+                    SendIntent(intent);
+                    return false;
+                }
+                if (type == "Gameplay.Units.Orders.DisbandOrder")
+                { SendIntent(new Intent { Kind = Disband, Handle = handle, Queued = queued }); return false; }
+                if (type == "Gameplay.Units.Orders.ReplenishOrder")
+                { SendIntent(new Intent { Kind = Replenish, Handle = handle, Queued = queued }); return false; }
+                if (type == "Gameplay.Units.Orders.BoardVehicleOrder")
+                {
+                    object vehicle = GameBridge.Member(order, "Vehicle");
+                    string key = Convert.ToString(GameBridge.Member(vehicle, "Id"));
+                    if (string.IsNullOrEmpty(key)) { Notify("车辆尚未同步，请稍后重试"); return false; }
+                    SendIntent(new Intent
+                    { Kind = BoardVehicle, Handle = handle, StructureKey = key, Queued = queued });
+                    return false;
+                }
+                if (type == "Gameplay.Units.Orders.FollowOrder")
+                {
+                    object target = GameBridge.Member(order, "GroupToFollow");
+                    int targetHandle = HandleOf == null ? 0 : HandleOf(target);
+                    if (targetHandle == 0) { Notify("目标小队尚未同步"); return false; }
+                    SendIntent(new Intent
+                    { Kind = Follow, Handle = handle, TargetHandle = targetHandle, Queued = queued });
+                    return false;
+                }
+                if (type == "Gameplay.Units.Orders.AttackGroupOrder")
+                {
+                    int targetHandle = HandleOf == null ? 0 : HandleOf(GameBridge.Member(order, "Target"));
+                    if (targetHandle == 0) { Notify("目标小队尚未同步"); return false; }
+                    SendIntent(new Intent
+                    { Kind = AttackGroup, Handle = handle, TargetHandle = targetHandle, Queued = queued });
+                    return false;
+                }
+                if (type == "Gameplay.Units.Orders.AttackBuildingOrder")
+                {
+                    string key = NetHeadquarters.Key(GameBridge.Member(order, "Building"));
+                    if (string.IsNullOrEmpty(key)) { Notify("目标建筑尚未同步"); return false; }
+                    SendIntent(new Intent
+                    { Kind = AttackBuilding, Handle = handle, StructureKey = key, Queued = queued });
+                    return false;
+                }
+                if (type == "Gameplay.Units.Orders.AttackSwarmOrder")
+                {
+                    object swarm = GameBridge.Member(order, "_swarm") ?? GameBridge.Member(order, "Swarm");
+                    string key = Convert.ToString(GameBridge.Member(swarm, "Id"));
+                    if (string.IsNullOrEmpty(key)) { Notify("目标虫群尚未同步"); return false; }
+                    SendIntent(new Intent
+                    { Kind = AttackSwarm, Handle = handle, StructureKey = key, Queued = queued });
+                    return false;
+                }
+                if (type == "Gameplay.Units.Orders.AttackVirtualGroupOrder")
+                {
+                    object virtualGroup = GameBridge.Member(order, "_virtualGroup")
+                        ?? GameBridge.Member(order, "VirtualGroup");
+                    string key = Convert.ToString(GameBridge.Member(virtualGroup, "ID"));
+                    if (string.IsNullOrEmpty(key)) { Notify("目标敌群尚未同步"); return false; }
+                    SendIntent(new Intent
+                    { Kind = AttackVirtualGroup, Handle = handle, StructureKey = key, Queued = queued });
+                    return false;
+                }
+                if (type == "Gameplay.Units.Orders.AttackOnGroundOrder")
+                {
+                    object info = GameBridge.Member(order, "_attackOnGroundInfo")
+                        ?? GameBridge.Member(order, "Info");
+                    object point = GameBridge.Member(info, "AttackPoint");
+                    object weapon = GameBridge.Member(info, "AttackableAccessoryResourceWeaponID");
+                    if (!(point is UnityEngine.Vector3) || weapon == null) return false;
+                    var at = (UnityEngine.Vector3)point;
+                    SendIntent(new Intent
+                    {
+                        Kind = AttackOnGround, Handle = handle, X = at.x, Y = at.y, Z = at.z,
+                        Radius = Convert.ToSingle(GameBridge.Member(info, "Radius") ?? 0f),
+                        Weapon = weapon.ToString(), Queued = queued
+                    });
+                    return false;
+                }
+                Notify("这项小队指令尚未同步，未在本地执行");
+                return false;
             }
             catch (Exception e)
             { Notify("移动命令未发出：" + (e.InnerException ?? e).Message); return false; }
@@ -391,46 +527,96 @@ namespace IFZ.ModPack
 
         public static string ExecuteIntent(Intent intent)
         {
-            if (intent == null || intent.Kind < Enter || intent.Kind > ReturnHome) return "无效的小队指令";
+            if (intent == null || intent.Kind < Enter || intent.Kind > AttackOnGround)
+                return "无效的小队指令";
             string mine = NetCoop.CurrentOwner;
             if (NetCoop.OwnerOfSquad(intent.Handle) != mine) return "那是别人的小队";
             object group = NetHost.GroupByHandle(intent.Handle);
             if (group == null) return "这支小队已经不存在";
-            object target = intent.Kind == AttackGroup || intent.Kind == Follow
-                ? NetHost.GroupByHandle(intent.TargetHandle)
-                : intent.Kind == Enter || intent.Kind == AttackBuilding
-                    ? NetBasesPatches.FindBuilding(intent.StructureKey) : null;
-            if (intent.Kind == Enter && !GameBridge.Alive(target))
-                target = FindConvoy(intent.StructureKey);
+            object target = null;
+            if (intent.Kind == AttackGroup || intent.Kind == Follow)
+                target = NetHost.GroupByHandle(intent.TargetHandle);
+            else if (intent.Kind == Enter || intent.Kind == AreaEnter || intent.Kind == MoveToStructure
+                || intent.Kind == AttackBuilding)
+            {
+                target = NetBasesPatches.FindBuilding(intent.StructureKey);
+                if (!GameBridge.Alive(target) && intent.Kind != AttackBuilding)
+                    target = FindConvoy(intent.StructureKey);
+            }
+            else if (intent.Kind == BoardVehicle)
+                target = NetVehicleRepairs.FindForOrder(intent.StructureKey);
+            else if (intent.Kind == AttackSwarm)
+                target = FindSwarm(intent.StructureKey);
+            else if (intent.Kind == AttackVirtualGroup)
+                target = FindVirtualGroup(intent.StructureKey);
             if (intent.Kind == ReturnHome)
             {
                 NetBases.Base home = NetBases.Of(mine);
                 target = home == null ? null : home.Structure;
             }
-            if (intent.Kind != Disband && target == null) return "目标已经不存在";
+            bool targetless = intent.Kind == Disband || intent.Kind == Replenish
+                || intent.Kind == AttackOnGround;
+            if (!targetless && target == null) return "目标已经不存在";
             if (intent.Kind == AttackBuilding || intent.Kind == AttackGroup)
             {
                 string other = intent.Kind == AttackGroup ? NetCoop.OwnerOfGroup(target) : NetCoop.OwnerOfStructure(target);
                 if (other != null && (other == mine || !NetPact.CanFight(mine, other)))
                     return "不能攻击自己的单位或停战玩家";
             }
-            string typeName = intent.Kind == Enter || intent.Kind == ReturnHome
-                ? (target.GetType().Name.IndexOf("Convoy", StringComparison.Ordinal) >= 0
-                    ? "MoveToConvoyStructureOrder" : "MoveToBuildingOrder")
-                : intent.Kind == AttackBuilding ? "AttackBuildingOrder" : intent.Kind == AttackGroup
-                    ? "AttackGroupOrder" : intent.Kind == Follow ? "FollowOrder" : "DisbandOrder";
+            string typeName;
+            if (intent.Kind == Enter || intent.Kind == AreaEnter || intent.Kind == MoveToStructure
+                || intent.Kind == ReturnHome)
+                typeName = target.GetType().Name.IndexOf("Convoy", StringComparison.Ordinal) >= 0
+                    ? "MoveToConvoyStructureOrder" : "MoveToBuildingOrder";
+            else if (intent.Kind == AttackBuilding) typeName = "AttackBuildingOrder";
+            else if (intent.Kind == AttackGroup) typeName = "AttackGroupOrder";
+            else if (intent.Kind == Follow) typeName = "FollowOrder";
+            else if (intent.Kind == Disband) typeName = "DisbandOrder";
+            else if (intent.Kind == Replenish) typeName = "ReplenishOrder";
+            else if (intent.Kind == BoardVehicle) typeName = "BoardVehicleOrder";
+            else if (intent.Kind == AttackSwarm) typeName = "AttackSwarmOrder";
+            else if (intent.Kind == AttackVirtualGroup) typeName = "AttackVirtualGroupOrder";
+            else typeName = "AttackOnGroundOrder";
             Type orderType = ReflectionUtil.FindType("Gameplay.Units.Orders." + typeName);
             if (orderType == null) return "原生指令类型不可用";
             try
             {
                 object order = null;
+                object constructorTarget = target;
+                if (intent.Kind == AttackOnGround)
+                {
+                    if (string.IsNullOrEmpty(intent.Weapon) || intent.Weapon.Length > 128
+                        || float.IsNaN(intent.Y) || float.IsInfinity(intent.Y)
+                        || float.IsNaN(intent.Radius) || float.IsInfinity(intent.Radius)
+                        || intent.Radius < 0f || intent.Radius > 10000f)
+                        return "地面攻击参数无效";
+                    Type infoType = ReflectionUtil.FindType("Gameplay.Units.Orders.AttackOnGroundInfo");
+                    if (infoType == null) return "地面攻击参数类型不可用";
+                    object info = null;
+                    foreach (ConstructorInfo ctor in infoType.GetConstructors())
+                    {
+                        ParameterInfo[] ip = ctor.GetParameters();
+                        if (ip.Length != 3 || !ip[1].ParameterType.IsEnum) continue;
+                        if (!Enum.IsDefined(ip[1].ParameterType, intent.Weapon)) return "攻击武器类型无效";
+                        info = ctor.Invoke(new[]
+                        {
+                            (object)new UnityEngine.Vector3(intent.X, intent.Y, intent.Z),
+                            Enum.Parse(ip[1].ParameterType, intent.Weapon), intent.Radius
+                        });
+                        break;
+                    }
+                    if (info == null) return "地面攻击参数不可用";
+                    constructorTarget = info;
+                }
+                bool noArguments = intent.Kind == Disband || intent.Kind == Replenish;
                 foreach (ConstructorInfo constructor in orderType.GetConstructors())
                 {
                     ParameterInfo[] ps = constructor.GetParameters();
-                    if (intent.Kind == Disband ? ps.Length != 0
-                        : ps.Length == 0 || !ps[0].ParameterType.IsInstanceOfType(target)) continue;
+                    if (noArguments ? ps.Length != 0
+                        : ps.Length == 0 || !ps[0].ParameterType.IsInstanceOfType(constructorTarget)) continue;
                     object[] args = new object[ps.Length];
-                    for (int i = 0; i < ps.Length; i++) args[i] = i == 0 ? target : ps[i].DefaultValue;
+                    for (int i = 0; i < ps.Length; i++)
+                        args[i] = i == 0 ? constructorTarget : ps[i].DefaultValue;
                     order = constructor.Invoke(args); break;
                 }
                 if (order == null) return "原生指令参数不可用";
@@ -438,11 +624,53 @@ namespace IFZ.ModPack
                 {
                     FieldInfo point = orderType.GetField(typeName == "MoveToConvoyStructureOrder"
                         ? "ClickPosition" : "MoveToPosition");
-                    if (point != null) point.SetValue(order, new UnityEngine.Vector3(intent.X, 0f, intent.Z));
+                    if (point != null) point.SetValue(order, new UnityEngine.Vector3(intent.X, intent.Y, intent.Z));
                 }
+                // Only a direct click has a MoveToPosition. For an area search the
+                // native order must choose the entrance at execution time.
                 return GiveNativeOrder(group, order, intent.Queued, intent.Kind == Enter);
             }
             catch (Exception e) { return "小队操作失败：" + (e.InnerException ?? e).Message; }
+        }
+
+        private static object FindSwarm(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            object spawner = GameBridge.Resolve("Gameplay.Units.Spawning.SwarmSpawner");
+            if (!GameBridge.Alive(spawner)) return null;
+            MethodInfo get = spawner.GetType().GetMethod("Get", new[] { typeof(string) });
+            if (get != null)
+            {
+                object found = get.Invoke(spawner, new object[] { key });
+                if (GameBridge.Alive(found)) return found;
+            }
+            IEnumerable swarms = GameBridge.Member(spawner, "Swarms") as IEnumerable;
+            if (swarms != null)
+                foreach (object swarm in swarms)
+                    if (GameBridge.Alive(swarm)
+                        && string.Equals(Convert.ToString(GameBridge.Member(swarm, "Id")), key,
+                            StringComparison.Ordinal)) return swarm;
+            return null;
+        }
+
+        private static object FindVirtualGroup(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            object controller = GameBridge.Resolve("Gameplay.Units.Enemy.VirtualGroupsController");
+            if (!GameBridge.Alive(controller)) return null;
+            MethodInfo get = controller.GetType().GetMethod("Get", new[] { typeof(string) });
+            if (get != null)
+            {
+                object found = get.Invoke(controller, new object[] { key });
+                if (GameBridge.Alive(found)) return found;
+            }
+            IEnumerable groups = GameBridge.Member(controller, "Groups") as IEnumerable;
+            if (groups != null)
+                foreach (object group in groups)
+                    if (GameBridge.Alive(group)
+                        && string.Equals(Convert.ToString(GameBridge.Member(group, "ID")), key,
+                            StringComparison.Ordinal)) return group;
+            return null;
         }
 
         internal static string GiveNativeOrder(object group, object order, bool queued, bool checkLoop)
@@ -482,7 +710,7 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.VerboseInfo("player order observer: " + e.Message); }
         }
 
-        private static bool ContainsOrder(object queue, object order)
+        internal static bool ContainsOrder(object queue, object order)
         {
             if (order == null || queue == null) return false;
             if (ReferenceEquals(GameBridge.Member(queue, "CurrentOrder"), order)) return true;

@@ -39,10 +39,13 @@ mod / proto / net{direct,relay,steam,fail,drops}
 - 完整 IP（只留前两段：`203.0.x.x`，够定位运营商和地区，定位不到机器）
 - Steam64 ID
 - 房间号、房间名、token
+- 键名以 token / secret / pass(word|wd) / pwd / api_key / auth(orization|orized) / code 结尾的 `键=值`（`access_token=`、`password=`、`api_key=`、`error_code=` 等）
+- `Authorization:` 头、`Bearer` / `Basic` 凭据，以及 JWT（`eyJ…` 三段式）
 - 存档内容、聊天、玩家起的小队名、城市名
 - 任何截图或文件
 
 `Telemetry.Scrub()` 在**入队之前**执行——日志一旦发出去就收不回来，不能指望服务器再擦一遍。
+脱敏只认 `=` 作分隔符，并且要求键名以敏感词结尾，所以 `author=bob`、`exit code: 1`、`basic authentication failed` 这类普通诊断文本保持原样。
 服务端收到后会再擦一次 IP，因为不能假设客户端可信。
 
 ## 三、怎么关

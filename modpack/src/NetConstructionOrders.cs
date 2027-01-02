@@ -49,7 +49,7 @@ namespace IFZ.ModPack
             public float Total, Left, Worked, Discover, OneDiscover;
             public readonly List<Crate> Crates = new List<Crate>();
         }
-        private sealed class Container
+        internal sealed class Container
         {
             public int Capacity;
             public readonly Dictionary<string, float> Resources = new Dictionary<string, float>(StringComparer.Ordinal);
@@ -335,7 +335,7 @@ namespace IFZ.ModPack
             else state.Revision = record.State.Revision;
             record.State = state; record.Structure = new WeakReference(structure); return state;
         }
-        private static Container CaptureContainer(object container)
+        internal static Container CaptureContainer(object container)
         {
             if (container == null) return null;
             var result = new Container { Capacity = Convert.ToInt32(GameBridge.Member(container, "Capacity") ?? 0) };
@@ -358,7 +358,7 @@ namespace IFZ.ModPack
             if (!Enabled()) return; if (Guest()) { ApplyPending(); return; }
             float now = UnityEngine.Time.unscaledTime; if (now < _nextSample) return; _nextSample = now + .25f;
             PruneDeadRecords();
-            List<object> structures = Structures(); if (structures.Count == 0) return; int budget = Math.Min(128, structures.Count);
+            List<object> structures = Structures(true); if (structures.Count == 0) return; int budget = Math.Min(128, structures.Count);
             while (budget-- > 0)
             { if (_cursor >= structures.Count) _cursor = 0; State state = Capture(structures[_cursor++]);
               if (state != null && !Equal(Records[state.Key].Published, Records[state.Key].Signature)) PublishState(state); }
@@ -394,8 +394,7 @@ namespace IFZ.ModPack
                 .I32(state.Generation).I32(revision ? state.Revision : 0).Bool(state.City).Bool(state.Horizontal)
                 .F32(state.Progress).F32(state.Partial).F32(state.Target).F32(state.Length).F32(state.Rotation).F32(state.Hp).F32(state.MaxHp).F32(state.StartPartial).F32(state.StartHealth);
             WriteLedger(writer, state.Cost); WriteLedger(writer, state.Total); WriteLedger(writer, state.Used);
-            writer.Bool(state.Materials != null); if (state.Materials != null)
-            { writer.I32(state.Materials.Capacity).U16((ushort)state.Materials.Resources.Count); foreach (var item in state.Materials.Resources) writer.Text(item.Key).F32(item.Value); WriteLedger(writer, state.Materials.Locked); }
+            WriteContainer(writer, state.Materials);
             writer.Bool(state.Loot != null); if (state.Loot != null)
             {
                 writer.F32(state.Loot.Total).F32(state.Loot.Left).F32(state.Loot.Worked).F32(state.Loot.Discover).F32(state.Loot.OneDiscover).U16((ushort)state.Loot.Crates.Count);
@@ -455,7 +454,7 @@ namespace IFZ.ModPack
                     { IDictionary values = GameBridge.Member(native, ledger) as IDictionary; if (values != null) values.Clear(); }
                 }
                 object container = GameBridge.Member(structure, "ResourcesContainer");
-                IDictionary resources = GameBridge.Member(container, "_resources") as IDictionary, locked = GameBridge.Member(container, "_lr") as IDictionary;
+                IDictionary resources = GameBridge.Member(container, "_resources") as IDictionary, locked = GameBridge.Member(container, "LockedResources") as IDictionary;
                 if (resources != null)
                 { var resourcesKeys = new List<object>(); foreach (object resource in resources.Keys) resourcesKeys.Add(resource); foreach (object resource in resourcesKeys) resources[resource] = 0f; }
                 if (locked != null) locked.Clear(); if (container != null) WriteOptional(container, "_usedCapacity", 0);
@@ -537,15 +536,7 @@ namespace IFZ.ModPack
             ReadLedger(reader, state.Cost); ReadLedger(reader, state.Total); ReadLedger(reader, state.Used);
             foreach (var item in state.Cost) if (!state.Total.ContainsKey(item.Key) || item.Value > state.Total[item.Key]) throw new InvalidOperationException("施工材料台账无效");
             foreach (var item in state.Used) if (!state.Total.ContainsKey(item.Key) || item.Value > state.Total[item.Key]) throw new InvalidOperationException("施工已用材料台账无效");
-            if (reader.Bool())
-            {
-                state.Materials = new Container { Capacity = reader.I32() }; int count = reader.U16();
-                if (state.Materials.Capacity < 0 || count > MaximumResources) throw new InvalidOperationException("施工资源容器无效");
-                for (int i = 0; i < count; i++)
-                { string resource = reader.Text(); float amount = reader.F32(); if (!ValidText(resource, 128) || !Finite(amount) || amount < 0f || state.Materials.Resources.ContainsKey(resource)) throw new InvalidOperationException("施工资源数量无效"); state.Materials.Resources.Add(resource, amount); }
-                ReadLedger(reader, state.Materials.Locked);
-                UsedCapacity(state.Materials);
-            }
+            state.Materials = ReadContainer(reader);
             if (reader.Bool())
             {
                 state.Loot = new Scavenge { Total = reader.F32(), Left = reader.F32(), Worked = reader.F32(), Discover = reader.F32(), OneDiscover = reader.F32() }; int count = reader.U16();
@@ -563,11 +554,17 @@ namespace IFZ.ModPack
         public static void ApplyPending()
         {
             if (!Enabled() || !Guest() || Pending.Count == 0) return;
-            var keys = new List<string>(Pending.Keys); int budget = Math.Min(32, keys.Count); Dictionary<string, object> structures = IndexStructures();
+            var keys = new List<string>(Pending.Keys); int budget = Math.Min(32, keys.Count);
             if (_pendingCursor >= keys.Count) _pendingCursor = 0;
+            var batch = new List<string>(budget);
             while (budget-- > 0)
             {
                 string key = keys[_pendingCursor++]; if (_pendingCursor == keys.Count) _pendingCursor = 0;
+                batch.Add(key);
+            }
+            Dictionary<string, object> structures = IndexStructures(batch);
+            foreach (string key in batch)
+            {
                 State state = Pending[key]; object structure; structures.TryGetValue(key, out structure);
                 if (!GameBridge.Alive(structure) || !Apply(structure, state)) continue;
                 Applied[key] = state.Revision; Pending.Remove(key);
@@ -676,7 +673,7 @@ namespace IFZ.ModPack
             Write(work, "_timeToScavenge", loot.Total); Write(work, "_timeLeftToScavenge", loot.Left);
             WriteOptional(work, "_timeScavenged", loot.Worked); WriteOptional(work, "_discoverTime", loot.Discover); WriteOptional(work, "_oneDiscoverTime", loot.OneDiscover);
         }
-        private static object CreateScavengeWork(object structure)
+        internal static object CreateScavengeWork(object structure)
         {
             if (structure == null) return null;
             // 0.26.12.15 split validation from resource generation and made the
@@ -707,10 +704,39 @@ namespace IFZ.ModPack
             }
             return null;
         }
-        private static void ApplyContainer(object target, Container state)
+        internal static void WriteContainer(NetWriter writer, Container state)
+        {
+            writer.Bool(state != null);
+            if (state == null) return;
+            if (state.Resources.Count > MaximumResources || state.Locked.Count > MaximumResources)
+                throw new InvalidOperationException("资源种类过多");
+            writer.I32(state.Capacity).U16((ushort)state.Resources.Count);
+            foreach (var item in state.Resources) writer.Text(item.Key).F32(item.Value);
+            WriteLedger(writer, state.Locked);
+        }
+        internal static Container ReadContainer(NetReader reader)
+        {
+            if (!reader.Bool()) return null;
+            var state = new Container { Capacity = reader.I32() };
+            int count = reader.U16();
+            if (state.Capacity < 0 || count > MaximumResources) throw new InvalidOperationException("资源容器无效");
+            for (int i = 0; i < count; i++)
+            {
+                string resource = reader.Text(); float amount = reader.F32();
+                if (!ValidText(resource, 128) || !Finite(amount) || amount < 0f || state.Resources.ContainsKey(resource))
+                    throw new InvalidOperationException("资源数量无效");
+                state.Resources.Add(resource, amount);
+            }
+            ReadLedger(reader, state.Locked);
+            UsedCapacity(state);
+            return state;
+        }
+        internal static void ApplyContainer(object target, Container state)
         {
             if (state == null) return; if (target == null) throw new MissingMemberException("construction resource container");
-            IDictionary resources = GameBridge.Member(target, "_resources") as IDictionary, locked = GameBridge.Member(target, "_lr") as IDictionary;
+            // The two supported games name the backing field _lr / lockedResources.
+            // Both expose the very same mutable dictionary through LockedResources.
+            IDictionary resources = GameBridge.Member(target, "_resources") as IDictionary, locked = GameBridge.Member(target, "LockedResources") as IDictionary;
             if (resources == null || locked == null) throw new MissingMemberException("construction container backing fields");
             Type resourceType = resources.GetType().GetGenericArguments()[0];
             var parsed = new Dictionary<object, float>(); var parsedLocked = new Dictionary<object, int>();
@@ -769,7 +795,7 @@ namespace IFZ.ModPack
             if (method == null) throw new MissingMethodException("ChangeTo"); Type type = method.GetParameters()[0].ParameterType;
             object state = type.IsEnum ? Enum.Parse(type, phase) : (object)phase; method.Invoke(machine, new[] { state, (object)false });
         }
-        private static List<object> Structures()
+        private static List<object> Structures(bool periodic = false, IEnumerable<string> requested = null)
         {
             if (Snapshot != null) return Snapshot() ?? new List<object>();
             var result = new List<object>(); var seen = new HashSet<object>();
@@ -777,15 +803,44 @@ namespace IFZ.ModPack
             foreach (string name in new[] { "BuildingsController", "FarmlandsController", "TowersController", "WallsController", "GatesController", "FishermanStructureController", "ClayPitStructureController" })
             {
                 object controller = GameBridge.Member(router, name); if (controller == null && name == "BuildingsController") controller = GameBridge.Resolve("Controllers.BuildingsController");
+                if (name == "BuildingsController")
+                {
+                    // A guest may still have an untouched lot for a host construction.
+                    // Resolve those IDs directly, not through its local interaction list.
+                    var index = GameBridge.Member(controller, "BuildingsToId") as IDictionary;
+                    if (requested != null && index != null)
+                    {
+                        foreach (string key in requested)
+                        {
+                            long id;
+                            if (!long.TryParse(key, out id)) continue;
+                            object item = index[id];
+                            if (GameBridge.Alive(item) && seen.Add(item)) result.Add(item);
+                        }
+                        continue;
+                    }
+                    var active = periodic ? GameBridge.Member(controller, "BuildingsWithInteraction") as IEnumerable : null;
+                    if (active != null)
+                    {
+                        foreach (object item in active) if (GameBridge.Alive(item) && seen.Add(item)) result.Add(item);
+                        // Cancellation may already have removed the work from the native list.
+                        foreach (Record record in Records.Values)
+                        {
+                            object item = record.Structure == null ? null : record.Structure.Target;
+                            if (GameBridge.Alive(item) && seen.Add(item)) result.Add(item);
+                        }
+                        continue;
+                    }
+                }
                 IEnumerable all = (GameBridge.Member(controller, "Objects") ?? GameBridge.Member(controller, "Buildings") ?? GameBridge.Member(controller, "Gates")) as IEnumerable;
                 if (all == null) continue; foreach (object item in all) if (GameBridge.Alive(item) && seen.Add(item)) result.Add(item);
             }
             return result;
         }
         private static object Find(string key)
-        { object found = null; foreach (object item in Structures()) if (Key(item) == key) { if (found != null) return null; found = item; } return found; }
-        private static Dictionary<string, object> IndexStructures()
-        { var index = new Dictionary<string, object>(StringComparer.Ordinal); foreach (object item in Structures()) { string key = Key(item); if (string.IsNullOrEmpty(key)) continue; if (index.ContainsKey(key)) index[key] = null; else index.Add(key, item); } return index; }
+        { object found = null; foreach (object item in Structures(false, new[] { key })) if (Key(item) == key) { if (found != null) return null; found = item; } return found; }
+        private static Dictionary<string, object> IndexStructures(IEnumerable<string> requested = null)
+        { var index = new Dictionary<string, object>(StringComparer.Ordinal); foreach (object item in Structures(false, requested)) { string key = Key(item); if (string.IsNullOrEmpty(key)) continue; if (index.ContainsKey(key)) index[key] = null; else index.Add(key, item); } return index; }
         private static void PruneDeadRecords()
         { var dead = new List<string>(); foreach (var item in Records) if (item.Value.Structure == null || !GameBridge.Alive(item.Value.Structure.Target)) dead.Add(item.Key); foreach (string key in dead) Records.Remove(key); }
         private static bool Equal(byte[] a, byte[] b) { if (a == null || b == null || a.Length != b.Length) return false; for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false; return true; }

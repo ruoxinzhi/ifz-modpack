@@ -484,7 +484,19 @@ namespace IFZ.ModPack
             s = Replace(s, @"\b7656119\d{10}\b", "steam:<id>");
 
             // 令牌与房间号：形如 token=abc / code=ABCDEF
-            s = Replace(s, @"(?i)\b(token|code|pass|pwd)=([A-Za-z0-9_\-]{4,})", "$1=<redacted>");
+            // Key/value secrets. The key must END in a secret word (optionally followed by _suffix
+            // segments) so "author=bob" or "passenger=3" stay readable while "access_token=",
+            // "password=", "api_key=" and "error_code=" are redacted. Only '=' separates: a
+            // colon rule would eat ordinary diagnostics such as "exit code: 1".
+            s = Replace(s, @"(?i)\b([A-Za-z0-9_\-]*(?:token|secret|pass(?:word|wd)?|pwd|api[_\-]?key|auth(?:orization|orized)?|code)(?:[_\-][A-Za-z0-9_\-]+)*)=([^\s&;,]+)", "$1=<redacted>");
+
+            // Authorization headers and bearer/basic credentials. The credential must contain a
+            // digit or a token symbol so prose like "basic authentication failed" is preserved.
+            s = Replace(s, @"(?i)\b(authorization\s*:\s*)(?:bearer|basic)?\s*(?=[A-Za-z0-9._\-+/=]*[0-9._\-+/=])[A-Za-z0-9._\-+/=]{8,}", "$1<redacted>");
+            s = Replace(s, @"(?i)\b(bearer|basic)\s+(?=[A-Za-z0-9._\-+/=]*[0-9._\-+/=])[A-Za-z0-9._\-+/=]{8,}", "$1 <redacted>");
+
+            // JWTs (header.payload.signature) survive every key=value rule above
+            s = Replace(s, @"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}", "<jwt>");
 
             return s;
         }

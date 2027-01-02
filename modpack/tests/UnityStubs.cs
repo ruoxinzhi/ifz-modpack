@@ -814,6 +814,19 @@ namespace Gameplay.Units
         {
             get { return StubSelected; }
         }
+        public int SquadDecreases;
+        public void DecreaseMaxSquadCount(object structure) { SquadDecreases++; }
+    }
+
+    public sealed class SquadCreatorController
+    {
+        public readonly System.Collections.Generic.List<object> StructuresWithSquadCreator =
+            new System.Collections.Generic.List<object>();
+        public int SquadCreatorRemovals;
+        public void RemoveStructureWithSquadCreator(object structure)
+        {
+            if (StructuresWithSquadCreator.Remove(structure)) SquadCreatorRemovals++;
+        }
     }
 }
 

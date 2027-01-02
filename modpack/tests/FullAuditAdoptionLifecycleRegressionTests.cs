@@ -356,6 +356,62 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
             return retained && reserved && restored && retry == null && f.Building.Adaptations == 2
                 && NetBases.Of("p2") != null && NetBases.Of("p2").Key == f.Building.Id;
         });
+        Case(check, "HQ relocation: the old native HQ becomes an unclaimed warehouse that can be occupied again", delegate(Fixture f)
+        {
+            f.ConfigureHeadquarters();
+            var next = new NativeBuilding { Id = "relocated", Purse = f.OriginalRooms };
+            next.StateMachine.State.Purse = f.OriginalRooms; f.AddBuilding(next);
+            if (NetBasesPatches.Claim(f.Building, "p2", 1f) != null) return false;
+            var store = f.Building.StructureResourceContainer;
+            f.Building.Generated = true;
+            f.Creators.StructuresWithSquadCreator.Add(f.Building);
+            f.EnableStockroomRetirement(f.Building);
+            string relocation = NetBasesPatches.Claim(next, "p2", 1f);
+            if (relocation != null) throw new InvalidOperationException("relocation failed: " + relocation);
+            bool released = next.IsHq && NetBases.Of("p2").Key == next.Id && !f.Building.IsHq
+                && f.Building.Draft.Id == "bld_warehouse" && f.Building.IsDone && f.Building.Adaptations == 1
+                && !f.Building.IsClaimedByPlayer && NetCoop.OwnerOfStructure(f.Building) == null
+                && ReferenceEquals(store, f.Building.StructureResourceContainer)
+                && f.Creators.SquadCreatorRemovals == 1 && f.Squads.SquadDecreases == 1
+                && f.PeerRooms.RemovedStockrooms == 1 && f.PeerRooms.Stockrooms.Count == 0;
+            var changes = NetAdopt.CompletedChanges();
+            bool reported = changes.Exists(op => op.Key == f.Building.Id && op.DraftId == "bld_warehouse");
+            bool repeated = NetAdopt.CompletedChanges().Exists(op => op.Key == f.Building.Id && op.DraftId == "bld_warehouse");
+            if (!released)
+                throw new InvalidOperationException("old HQ was not released: claimed=" + f.Building.IsClaimedByPlayer
+                    + " owner=" + (NetCoop.OwnerOfStructure(f.Building) ?? "none")
+                    + " draft=" + f.Building.Draft.Id + " done=" + f.Building.IsDone
+                    + " adaptations=" + f.Building.Adaptations
+                + " store=" + ReferenceEquals(store, f.Building.StructureResourceContainer)
+                + " creators=" + f.Creators.SquadCreatorRemovals
+                + " slots=" + f.Squads.SquadDecreases
+                + " stockrooms=" + f.PeerRooms.RemovedStockrooms);
+            string reclaim = NetBasesPatches.Claim(f.Building, "p2", 1f);
+            if (!reported || repeated || reclaim != null || !f.Building.IsHq
+                || NetBases.Of("p2") == null || NetBases.Of("p2").Key != f.Building.Id
+                || !ReferenceEquals(store, f.Building.StructureResourceContainer))
+                throw new InvalidOperationException("old HQ could not be reoccupied: reported=" + reported
+                    + " repeated=" + repeated + " " + (reclaim ?? "wrong resulting home"));
+            return true;
+        });
+        Case(check, "HQ relocation: a failed move keeps the previous native home", delegate(Fixture f)
+        {
+            f.ConfigureHeadquarters();
+            var next = new NativeBuilding { Id = "failed-move", Purse = f.OriginalRooms, ThrowHqBeforeComplete = true };
+            next.StateMachine.State.Purse = f.OriginalRooms; f.AddBuilding(next);
+            return NetBasesPatches.Claim(f.Building, "p2", 1f) == null
+                && NetBasesPatches.Claim(next, "p2", 1f) != null && f.Building.IsHq && !next.IsHq
+                && NetBases.Of("p2").Key == f.Building.Id;
+        });
+        Case(check, "City refresh: completed changes use the native adapted set, not every empty city block", delegate(Fixture f)
+        {
+            f.ConfigureHeadquarters();
+            if (NetBasesPatches.Claim(f.Building, "p2", 1f) != null) return false;
+            var city = new LargeCity();
+            f.UseCity(city);
+            var changes = NetAdopt.CompletedChanges();
+            return changes.Count == 1 && changes[0].Key == f.Building.Id && city.Visits == 0;
+        });
         Case(check, "HQ recovery: a completed native conversion survives a throwing terminal callback without adapting twice", delegate(Fixture f)
         {
             f.ConfigureHeadquarters(); f.Building.ThrowHqAfterComplete = true;
@@ -409,6 +465,17 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
         check(name, passed, detail);
     }
 
+    private sealed class LargeCity
+    {
+        internal int Visits;
+        internal IEnumerable All(NativeBuilding adapted)
+        {
+            var empty = new NativeBuilding();
+            for (int i = 0; i < 30000; i++) { Visits++; yield return empty; }
+            yield return adapted;
+        }
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly Dictionary<FieldInfo, object> Fields = new Dictionary<FieldInfo, object>();
@@ -416,9 +483,12 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
         private readonly string PreviousOwner = NetCoop.CurrentOwner;
         private readonly Controllers.BuildingsController Buildings = new Controllers.BuildingsController();
         internal readonly NativeAdoptPersistenceRegressionTests.NativeRooms OriginalRooms = new NativeAdoptPersistenceRegressionTests.NativeRooms();
-        private readonly NativeAdoptPersistenceRegressionTests.NativeRooms PeerRooms = new NativeAdoptPersistenceRegressionTests.NativeRooms();
+        internal readonly NativeAdoptPersistenceRegressionTests.NativeRooms PeerRooms =
+            new NativeAdoptPersistenceRegressionTests.NativeRooms();
         internal readonly NativeBuilding Building = new NativeBuilding();
         internal readonly Controllers.AdaptController Adapter = new Controllers.AdaptController();
+        internal readonly Gameplay.Units.SquadCreatorController Creators = new Gameplay.Units.SquadCreatorController();
+        internal readonly Gameplay.Units.SquadsController Squads = new Gameplay.Units.SquadsController();
 
         internal Fixture()
         {
@@ -427,6 +497,8 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
             Buildings.Buildings = new[] { Building };
             Cache(typeof(Controllers.BuildingsController), Buildings);
             Cache(typeof(Controllers.AdaptController), Adapter);
+            Cache(typeof(Gameplay.Units.SquadCreatorController), Creators);
+            Cache(typeof(Gameplay.Units.SquadsController), Squads);
             Set(typeof(NetPopulation), "<Bound>k__BackingField", false);
             Set(typeof(NetBuild), "BuilderSource", (Func<float, float, object[]>)(delegate { return new object[0]; }));
             Set(typeof(NetBuild), "_stateMachine", typeof(NativeBuilding).GetField("StateMachine"));
@@ -499,7 +571,23 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
             Set(typeof(NetBasesPatches), "_getId", typeof(NativeBuilding).GetMethod("GetId"));
             Set(typeof(NetBasesPatches), "_getPosition", typeof(NativeBuilding).GetProperty("Position").GetGetMethod());
         }
+        internal void EnableStockroomRetirement(object building)
+        {
+            PeerRooms.Stockrooms.Add(building);
+            Set(typeof(NetTreasury), "_stockrooms",
+                typeof(NativeAdoptPersistenceRegressionTests.NativeRooms).GetField("Stockrooms",
+                    BindingFlags.Public | BindingFlags.Instance));
+            Set(typeof(NetTreasury), "_removeStockroom",
+                typeof(NativeAdoptPersistenceRegressionTests.NativeRooms).GetMethod("RemoveStockroom",
+                    BindingFlags.NonPublic | BindingFlags.Instance));
+            object seat = ((IDictionary)typeof(NetTreasury)
+                .GetField("Purses", Static).GetValue(null))["p2"];
+            seat.GetType().GetField("Native").SetValue(seat, true);
+            seat.GetType().GetField("Controller").SetValue(seat, PeerRooms);
+        }
         internal void AddBuilding(NativeBuilding building) { Buildings.Buildings = new[] { Building, building }; }
+        internal void UseCity(LargeCity city)
+        { Buildings.Buildings = city.All(Building); Buildings.AdaptedBuildings = new[] { Building }; }
         public void Dispose()
         {
             NetAdopt.Reset(); NetCoop.Reset(); NetBases.Reset(); NetCoop.Enter(PreviousOwner);
@@ -581,6 +669,7 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
         public bool ThrowBeforeStart, NoopStart, ThrowDoneOnce, ThrowDuringEnter, ThrowAfterStart, Done, Claimed, Constructing, Extra;
         public int StartCalls, Adaptations;
         public bool ThrowHqBeforeComplete, ThrowHqAfterComplete, Repairing;
+        public bool Generated;
         public bool IsHq { get { return (Done || Repairing || Extra) && Draft.Id == "bld_hq"; } }
         public UnityEngine.Vector3 Position { get { return transform.position; } }
         public NativeAdoptPersistenceRegressionTests.NativeRooms Purse;
@@ -607,7 +696,7 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
         public string GetId() { return Id; }
         public void MarkAsClaimedByPlayer() { Claimed = true; }
         public void MarkAsUnclaimedByPlayer() { Claimed = false; }
-        public void SetDraft(NativeDraft draft) { Draft = draft; }
+        public void SetDraft(NativeDraft draft) { Draft = draft; if (Generated) Claimed = false; }
         public void StartAdapt(object draft)
         {
             StartCalls++;

@@ -662,6 +662,28 @@ namespace IFZ.ModPack
             }
         }
 
+        internal static bool RetireStockroom(object structure, string owner)
+        {
+            if (structure == null || string.IsNullOrEmpty(owner)) return false;
+            string keep = _current;
+            try
+            {
+                Enter(owner);
+                Seat seat = P;
+                if (seat == null || seat.Controller == null || _stockrooms == null) return true;
+                if (!HasStockroom(seat.Controller, structure)) return true;
+                if (_removeStockroom == null) return false;
+                _removeStockroom.Invoke(seat.Controller, new[] { structure });
+                return !HasStockroom(seat.Controller, structure);
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("stockroom retirement failed: " + e.Message);
+                return false;
+            }
+            finally { Enter(keep); }
+        }
+
         private static void RollbackStockroomAdoption(object controller, object structure)
         {
             // Native RemoveStockroom refuses the final warehouse and redistributes

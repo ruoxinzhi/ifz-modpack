@@ -243,6 +243,10 @@ namespace Gameplay.Units.Enemy
     {
         public readonly List<Gameplay.Units.Virtual.VirtualGroup> Created =
             new List<Gameplay.Units.Virtual.VirtualGroup>();
+public Gameplay.Units.Virtual.VirtualGroup Get(string id)
+{
+return Created.Find(group => group != null && group.ID == id);
+}
         public Gameplay.Units.Virtual.VirtualGroup Create(object draft, int size)
         {
             var group = new Gameplay.Units.Virtual.VirtualGroup { ID = "local-virtual-" + Created.Count };

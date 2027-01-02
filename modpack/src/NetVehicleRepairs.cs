@@ -579,6 +579,10 @@ namespace IFZ.ModPack
             object found = null; foreach (object vehicle in Vehicles()) if (GameBridge.Alive(vehicle) && Key(vehicle) == key)
             { if (found != null) throw new InvalidOperationException("车辆稳定编号重复，操作已停止。"); found = vehicle; } return found;
         }
+        internal static object FindForOrder(string key)
+        {
+            return string.IsNullOrEmpty(key) ? null : Find(key);
+        }
         private static void Changed(object vehicle)
         { string key = Key(vehicle); Known.Add(key); Last.Remove(key); if (Publish != null) Publish(Pack(Describe(vehicle))); }
 

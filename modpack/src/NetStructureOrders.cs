@@ -10,7 +10,8 @@ namespace IFZ.ModPack
     /// <summary>Native production and repair UI, executed only by the owning host seat.</summary>
     public static class NetStructureOrders
     {
-        public const byte Production = 1, CancelProduction = 2, Repair = 3, CancelRepair = 4;
+        public const byte Production = 1, CancelProduction = 2, Repair = 3, CancelRepair = 4,
+            Claim = 5;
         public sealed class Intent
         {
             public byte Kind;
@@ -72,6 +73,14 @@ namespace IFZ.ModPack
             count += Hook("UI.InfoPanels.NestedUIElements.ProductionPanel", "OnProductionBarClicked", "ProductionPrefix");
             count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnRepairCallback", "RepairPrefix");
             count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnRepairAllCallback", "RepairAllPrefix");
+            count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnClaimCallback", "ClaimPrefix");
+            count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnCustomizeCallback", nameof(HostOnlyActionPrefix));
+            count += Hook("UI.InfoPanels.RuinedStructurePanelInfo", "OnClaimClicked", "ClaimPrefix");
+            count += Hook("UI.InfoPanels.RuinedStructurePanelInfo", "OnRepairButtonClicked", "RepairPrefix");
+            count += Hook("UI.InfoPanels.RuinedStructurePanelInfo", "OnRepairAllButtonClicked", "RepairAllPrefix");
+            count += Hook("UI.InfoPanels.CustomizationProcessPanel", "OnCancelButtonClicked", nameof(HostOnlyActionPrefix));
+            count += Hook("Controllers.CustomizeBuildingController", "OnConstructionConfirmed", nameof(HostOnlyActionPrefix));
+            count += Hook("Gameplay.Units.Workers.WorkSystem.Works.CustomizationWork", "DeleteWork", nameof(HostOnlyActionPrefix));
             // Buttons and hotkeys meet here. No command routes these jobs to the host;
             // keep the work methods themselves available to the native loader and replicas.
             foreach (string action in new[] { "OnDeconstructCallback", "OnDeadaptCallback", "OnPlantExplosivesCallback", "OnDetonateCallback" })
@@ -192,6 +201,49 @@ namespace IFZ.ModPack
         }
         public static bool RepairPrefix(object __instance) { return RepairFromPanel(__instance, false); }
         public static bool RepairAllPrefix(object __instance) { return RepairFromPanel(__instance, true); }
+        public static bool ClaimPrefix(object __instance)
+        {
+            if (_mirror > 0 || !IsActive() && !IsGuest()) return true;
+            object structure = GameBridge.Member(__instance, "_displayedStructure")
+                ?? GameBridge.Member(__instance, "Structure");
+            string key = Key(structure);
+            if (string.IsNullOrEmpty(key)) { Notify("建筑尚未同步，暂时不能认领"); return false; }
+            if (Equals(GameBridge.Member(structure, "IsClaimedByPlayer"), true))
+            { Notify("这栋建筑已经被认领"); return false; }
+            if (MySeat == null) { Notify("玩家身份尚未就绪"); return false; }
+            string owner = NetCoop.OwnerOfStructure(structure);
+            if (!string.IsNullOrEmpty(owner) && owner != MySeat())
+            { Notify("这栋建筑属于其他玩家"); return false; }
+            if (IsGuest())
+            {
+                if (CanSend == null || !CanSend() || Submit == null)
+                { Notify("世界尚未同步，暂时不能认领"); return false; }
+                Submit(new Intent { Kind = Claim, Key = key });
+                HideClaimButton(__instance);
+                return false;
+            }
+            string keep = NetCoop.CurrentOwner;
+            try
+            {
+                NetCoop.Enter(MySeat());
+                string refusal = ExecuteClaim(structure, MySeat());
+                if (refusal != null) { Notify(refusal); return false; }
+                HideClaimButton(__instance);
+                return false;
+            }
+            finally { NetCoop.Enter(keep); }
+        }
+        private static void HideClaimButton(object panel)
+        {
+            object button = GameBridge.Member(panel, "claimButton");
+            object go = GameBridge.Member(button, "gameObject");
+            PromiseSetActive(go, false);
+        }
+        private static void PromiseSetActive(object go, bool active)
+        {
+            try { GameBridge.Method(go == null ? null : go.GetType(), "SetActive", 1)?.Invoke(go, new object[] { active }); }
+            catch (Exception) { }
+        }
         private static bool RepairFromPanel(object panel, bool all)
         {
             if (_mirror > 0 || !IsActive() && !IsGuest()) return true;
@@ -230,14 +282,16 @@ namespace IFZ.ModPack
         {
             if (GameplayPersistence.NativeSaveInProgress) return "房主正在存档，暂时不能改变世界状态";
             if (IsGuest()) return "建筑操作只能由房主执行";
-            if (intent == null || intent.Kind < Production || intent.Kind > CancelRepair
+            if (intent == null || intent.Kind < Production || intent.Kind > Claim
                 || string.IsNullOrEmpty(intent.Key) || intent.Key.Length > 512 || intent.Recipe == null || intent.Recipe.Length > 256
                 || intent.All && intent.Kind == CancelRepair) return "无效的建筑操作";
             string owner = NetCoop.CurrentOwner;
             if (string.IsNullOrEmpty(owner)) return "没有有效的玩家身份";
-            List<object> structures = Structures();
+            List<object> structures = Structures(intent.Kind != Claim);
             object source = Find(structures, intent.Key);
-            if (source == null || NetCoop.OwnerOfStructure(source) != owner) return "建筑不存在或不属于你";
+            if (source == null) return "建筑不存在或不属于你";
+            if (intent.Kind == Claim) return ExecuteClaim(source, owner);
+            if (NetCoop.OwnerOfStructure(source) != owner) return "建筑不存在或不属于你";
             string refusal = Validate(source, intent);
             if (refusal != null) return refusal;
             string draft = Id(GameBridge.Member(source, "Draft"));
@@ -267,6 +321,40 @@ namespace IFZ.ModPack
             }
             if (Broadcast != null) foreach (NetMessage packet in Pack(changed)) Broadcast(packet);
             return applied > 0 ? null : "建筑当前不能执行这个操作";
+        }
+        private static string ExecuteClaim(object structure, string owner)
+        {
+            if (!GameBridge.Alive(structure) || Flag(structure, "IsNpcStructure")
+                || Flag(structure, "IsDeconstructing") || GameBridge.IsDemolishedOrRubble(structure))
+                return "建筑当前不可认领";
+            string existing = NetCoop.OwnerOfStructure(structure);
+            if (!string.IsNullOrEmpty(existing) && existing != owner)
+                return "这栋建筑属于其他玩家";
+            if (Flag(structure, "IsClaimedByPlayer"))
+                return existing == owner ? null : "这栋建筑已经被认领";
+            string key = Key(structure);
+            InvokeOptional(structure, "MakePartOfZone");
+            if (!Flag(structure, "IsClaimedByPlayer")) return "认领未生效";
+            if (!NetCoop.BindStructure(structure, owner))
+            {
+                InvokeOptional(structure, "MarkAsUnclaimedByPlayer");
+                return "建筑归属无法登记";
+            }
+            object purse = NetEconomy.PurseFor(owner);
+            if (purse != null) NetEconomy.BindStructure(structure, purse);
+            object draft = GameBridge.Member(structure, "Draft");
+            bool stockroom = Equals(GameBridge.Member(draft, "HasStorageModule"), true)
+                && Equals(GameBridge.Member(draft, "IsStockroom"), true)
+                && !Equals(GameBridge.Member(draft, "IsPrivateStockroom"), true);
+            if (stockroom && NetTreasury.Native
+                && !NetTreasury.AdoptStockroom(structure))
+            {
+                InvokeOptional(structure, "MarkAsUnclaimedByPlayer");
+                NetCoop.ForgetStructure(key, owner);
+                return "仓库登记失败";
+            }
+            NetCoop.MarkDirty();
+            return null;
         }
         private static int ProductionFamily(object structure)
         {

@@ -39,6 +39,7 @@ internal static class FullAuditStructureRefreshScaleRegressionTests
     private sealed class NativeBuildings
     {
         public readonly City Buildings = new City();
+        public readonly List<Body> BuildingsWithInteraction = new List<Body>();
         public readonly Dictionary<long, Body> Index = new Dictionary<long, Body>();
         public IReadOnlyDictionary<long, Body> BuildingsToId { get { return Index; } }
         public void Add(long id, Body body) { Index.Add(id, body); Buildings.Values.Add(body); }
@@ -76,6 +77,22 @@ internal static class FullAuditStructureRefreshScaleRegressionTests
             var registered = new Dictionary<string, string> { { own.Key, "p1" }, { repair.Key, "p1" },
                 { ruined.Key, "p1" }, { scaffold.Key, "p2" }, { gate.Key, "p2" }, { "999999", "p1" }, { "malformed-native-id", "p1" } };
             NetCoop.ImportStructureOwners(registered); NetBases.Register(home.Key, "p0", 0f, 0f, home);
+            city.BuildingsWithInteraction.Add(scaffold);
+            var active = NetConstructionOrders.Active; var guest = NetConstructionOrders.GuestMode;
+            try
+            {
+                NetConstructionOrders.Reset(); NetConstructionOrders.Active = () => true;
+                NetConstructionOrders.GuestMode = () => false;
+                NetConstructionOrders.Tick();
+                check("City refresh: periodic construction examines the active site without walking 30000 empty buildings",
+                    city.Buildings.Visits == 0 && scaffold.Reads > 0,
+                    "city visits=" + city.Buildings.Visits + " scaffold reads=" + scaffold.Reads);
+            }
+            finally
+            {
+                NetConstructionOrders.Reset(); NetConstructionOrders.Active = active; NetConstructionOrders.GuestMode = guest;
+                city.Buildings.Visits = 0;
+            }
             check("Structure refresh: claimed building beyond a large unclaimed city prefix stays addressable",
                 ReferenceEquals(NetStructureOrders.FindOwnedStructure(own.Key), own), "");
             check("Structure refresh: repairing and ruined buildings remain in the native index even outside adapted list",

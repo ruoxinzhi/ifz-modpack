@@ -66,6 +66,7 @@ namespace IFZ.ModPack
         private static bool _restoreIndexed;
         private static bool _restoreLegacyClaims;
         private static readonly Dictionary<string, BuildingOp> Completed = new Dictionary<string, BuildingOp>();
+        private static readonly List<BuildingOp> CompletedOnce = new List<BuildingOp>();
         private static readonly Dictionary<Type, MethodInfo> ExecuteCache =
             new Dictionary<Type, MethodInfo>();
 
@@ -184,6 +185,7 @@ namespace IFZ.ModPack
             _restoreIndexed = false;
             _restoreLegacyClaims = false;
             Completed.Clear();
+            CompletedOnce.Clear();
             _nextHandle = 1;
         }
 
@@ -873,7 +875,10 @@ namespace IFZ.ModPack
         {
             if (!_bound || _buildings == null || _draft == null || _isClaimed == null || _isDone == null) yield break;
             object controller = GameBridge.Resolve("Controllers.BuildingsController");
-            IEnumerable buildings = controller == null ? null : _buildings.GetValue(controller, null) as IEnumerable;
+            // BuildingsController maintains the completed city subset on native state
+            // transitions. Don't reflect over every empty OSM building twice a second.
+            IEnumerable buildings = controller == null ? null :
+                (GameBridge.Member(controller, "AdaptedBuildings") ?? _buildings.GetValue(controller, null)) as IEnumerable;
             if (buildings == null) yield break;
             // Native controllers can change their list between generated frames.
             var snapshot = new List<object>(); foreach (object building in buildings) snapshot.Add(building);
@@ -916,10 +921,31 @@ namespace IFZ.ModPack
             return changed;
         }
 
+        internal static void RememberRetired(object building, string draftId)
+        {
+            if (!NetPatches.WorldAuthority || !_bound || _getId == null || !GameBridge.Alive(building)) return;
+            try
+            {
+                string key = _getId.Invoke(building, null) as string;
+                if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(draftId)) return;
+                float partial, length, rotation; bool horizontal;
+                NetBasesPatches.ReadGeometry(building, out partial, out horizontal, out length, out rotation);
+                var op = new BuildingOp { Op = BuildingOp.OpAdopted, Key = key, DraftId = draftId,
+                    Partial = partial, Horizontal = horizontal, Length = length, Rotation = rotation };
+                if (Remember(op)) CompletedOnce.Add(op);
+            }
+            catch (Exception e) { ModPackLog.Warn("retired HQ snapshot: " + e.GetBaseException().Message); }
+        }
+
         public static List<BuildingOp> CompletedChanges()
         {
             var result = new List<BuildingOp>();
-            foreach (BuildingOp op in CompletedSnapshot()) if (Remember(op)) result.Add(op);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (BuildingOp op in CompletedSnapshot())
+                if (seen.Add(op.Key) && Remember(op)) result.Add(op);
+            foreach (BuildingOp op in CompletedOnce)
+                if (seen.Add(op.Key)) result.Add(op);
+            CompletedOnce.Clear();
             return result;
         }
 
@@ -1153,6 +1179,11 @@ namespace IFZ.ModPack
                     && Math.Abs(current-partial) < 0.001f && currentHorizontal == horizontal
                     && Math.Abs(currentLength-length) < 0.001f && Math.Abs(currentRotation-rotation) < 0.001f;
                 if (matches) return true;
+                if (draftId == "bld_warehouse" && Equals(GameBridge.Member(building, "IsHq"), true))
+                {
+                    NetBasesPatches.RetireHeadquarters(building, draft, owner);
+                    return true;
+                }
                 MethodInfo adapt = building.GetType().GetMethod("AdaptImmediately",
                     BindingFlags.Public | BindingFlags.Instance);
                 if (adapt == null) return false;

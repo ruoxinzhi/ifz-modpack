@@ -126,6 +126,8 @@ namespace IFZ.ModPack
         public static bool BlockedWhenRouting(string name, bool partialLive, bool wallLive)
         {
             if (string.IsNullOrEmpty(name)) return false;
+            if (name.IndexOf("AreaDeconstruct", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
             bool partial = name.IndexOf("PartialAdapt", StringComparison.OrdinalIgnoreCase) >= 0
                            || name.IndexOf("VerticalAdapt", StringComparison.OrdinalIgnoreCase) >= 0;
             if (partial) return !partialLive;

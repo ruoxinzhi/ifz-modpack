@@ -152,6 +152,8 @@ namespace IFZ.ModPack
         private static MethodInfo _removeCharacter;   // Group.RemoveCharacter
         private static MethodInfo _killAll;           // Group.KillAllCharacters
         private static MethodInfo _characterKill;     // Character.Kill
+        private static MethodInfo _swapMembers;       // Group.SwapTwoMembers
+        private static MethodInfo _retireEmpty;       // Group.SetGroupAsEmpty
         private static readonly Dictionary<int, object> ByHandleMap =
             new Dictionary<int, object>();
         private static readonly Dictionary<int, string> HandleIds = new Dictionary<int, string>();
@@ -177,6 +179,7 @@ namespace IFZ.ModPack
             public float X, Z, StableSince;
             public bool HasPosition;
             public LocalMove Prediction;
+            public readonly List<LocalMove> Queued = new List<LocalMove>();
         }
         internal sealed class LocalMove
         {
@@ -257,6 +260,10 @@ namespace IFZ.ModPack
                         BindingFlags.Public | BindingFlags.Instance);
                     _killAll = _groupType.GetMethod("KillAllCharacters",
                         BindingFlags.Public | BindingFlags.Instance);
+                    _swapMembers = _groupType.GetMethod("SwapTwoMembers",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _retireEmpty = _groupType.GetMethod("SetGroupAsEmpty",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 }
                 Type characterType = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
                 if (characterType != null)
@@ -1084,21 +1091,31 @@ namespace IFZ.ModPack
             {
                 IList list = _characters.GetValue(group, null) as IList;
                 if (list == null) return false;
+                var ordered = new List<object>();
                 var wanted = new HashSet<object>();
                 foreach (string id in state.CharacterIds)
                 {
                     object person = NetUnits.Find(id);
                     if (person == null || !wanted.Add(person)) return false;
+                    ordered.Add(person);
                 }
                 var previous = new List<object>();
                 foreach (object person in list) previous.Add(person);
                 // Add replacements before detaching old members so the native group
                 // never becomes empty halfway through a same-size roster change.
-                foreach (object person in wanted)
-                    if (!list.Contains(person)) AssignGroup(person, group);
+                foreach (object person in ordered)
+                    if (!list.Contains(person)) TransferMember(person, group);
                 if (!partial)
                     foreach (object person in previous)
                         if (!wanted.Contains(person)) AssignGroup(person, null);
+                if (ordered.Count == 0)
+                {
+                    // Already empty before this state: a transfer took the last member
+                    // without the native retirement. The host now reports no members.
+                    if (previous.Count == 0) RetireEmptyGroup(group);
+                    return true;
+                }
+                RestoreOrder(group, list, ordered, wanted);
                 return true;
             }
             catch (Exception e)
@@ -1113,6 +1130,44 @@ namespace IFZ.ModPack
             args[0] = group; args[1] = true;
             for (int i = 2; i < args.Length; i++) args[i] = assign.GetParameters()[i].DefaultValue;
             assign.Invoke(person, args);
+        }
+
+        private static void TransferMember(object person, object group)
+        {
+            // Native drag-and-drop detaches with ignoreEmpty first: a swap leaves both
+            // squads empty for an instant and neither may be retired in between.
+            object previous = GameBridge.Member(person, "Group");
+            if (previous != null && !ReferenceEquals(previous, group) && _removeCharacter != null)
+            {
+                try { _removeCharacter.Invoke(previous, new[] { person, (object)true, (object)true }); }
+                catch (Exception e) { ModPackLog.Warn("group transfer: " + (e.InnerException ?? e).Message); }
+            }
+            AssignGroup(person, group);
+        }
+
+        private static void RestoreOrder(object group, IList list, List<object> ordered, HashSet<object> wanted)
+        {
+            if (_swapMembers == null || ordered.Count < 2 || list.Count < 2) return;
+            // Slots the authoritative roster names; members hidden by fog keep theirs.
+            var slots = new List<int>();
+            for (int i = 0; i < list.Count; i++) if (wanted.Contains(list[i])) slots.Add(i);
+            if (slots.Count != ordered.Count) return;
+            for (int k = 0; k < slots.Count; k++)
+            {
+                if (ReferenceEquals(list[slots[k]], ordered[k])) continue;
+                int found = -1;
+                for (int j = k + 1; j < slots.Count; j++)
+                    if (ReferenceEquals(list[slots[j]], ordered[k])) { found = slots[j]; break; }
+                if (found < 0) continue;
+                _swapMembers.Invoke(group, new[] { list[slots[k]], list[found] });
+            }
+        }
+
+        private static void RetireEmptyGroup(object group)
+        {
+            if (_retireEmpty == null || !GameBridge.Alive(group)) return;
+            try { _retireEmpty.Invoke(group, null); }
+            catch (Exception e) { ModPackLog.Warn("group retirement: " + (e.InnerException ?? e).Message); }
         }
 
         /// <summary>
@@ -1204,6 +1259,14 @@ namespace IFZ.ModPack
                 heard.Prediction = null;
                 if (ReferenceEquals(previous.Group, Index[state.Id])
                     && NetOrders.WithdrawGroundOrder(previous.Group, previous.Order)) LastTarget.Remove(state.Id);
+            }
+            if (heard.Queued.Count > 0
+                && (heard.Queued[0].Owner != state.Owner || heard.Queued[0].Handle != state.Handle))
+            {
+                foreach (LocalMove queued in heard.Queued)
+                    if (ReferenceEquals(queued.Group, Index[state.Id]))
+                        NetOrders.WithdrawGroundOrder(queued.Group, queued.Order);
+                heard.Queued.Clear();
             }
             if (HoldingMove(heard, now)) { ScheduleSettle(state.Id, heard); return true; }
             float lastX, lastZ;
@@ -1332,10 +1395,18 @@ namespace IFZ.ModPack
                 Waiting = queued && !ReferenceEquals(GameBridge.Member(group, "CurrentOrder")
                     ?? GameBridge.Member(group, "FirstOrder"), order),
                 Started = now, Until = now + .5f };
-            if (!move.Waiting)
+            FollowTarget heard;
+            if (!FollowTargets.TryGetValue(id, out heard)) FollowTargets[id] = heard = new FollowTarget();
+            if (move.Waiting)
             {
-                FollowTarget heard;
-                if (!FollowTargets.TryGetValue(id, out heard)) FollowTargets[id] = heard = new FollowTarget();
+                // Keep the queued order so it can be guarded once the native queue starts it.
+                object queue = QueueOf(group);
+                for (int i = heard.Queued.Count - 1; i >= 0; i--)
+                    if (!NetOrders.ContainsOrder(queue, heard.Queued[i].Order)) heard.Queued.RemoveAt(i);
+                if (!heard.Queued.Contains(move)) heard.Queued.Add(move);
+            }
+            else
+            {
                 heard.Prediction = move;
                 ScheduleSettle(id, heard);
             }
@@ -1346,14 +1417,19 @@ namespace IFZ.ModPack
         {
             string id;
             FollowTarget heard;
-            return HandleIds.TryGetValue(handle, out id) && FollowTargets.TryGetValue(id, out heard)
-                ? heard.Prediction : null;
+            if (!HandleIds.TryGetValue(handle, out id) || !FollowTargets.TryGetValue(id, out heard)) return null;
+            if (heard.Prediction == null) heard.Prediction = StartedQueuedMove(heard, UnityEngine.Time.unscaledTime);
+            return heard.Prediction;
         }
 
         private static bool HoldingMove(FollowTarget heard, float now)
         {
             LocalMove move = heard.Prediction;
-            if (move == null) return false;
+            if (move == null)
+            {
+                move = heard.Prediction = StartedQueuedMove(heard, now);
+                if (move == null) return false;
+            }
             if (now >= move.Started && NetPatches.GuestCommandsReady && NetPatches.CurrentSeat == move.Owner
                 && NetCoop.OwnsSquad(move.Owner, move.Handle) && ReferenceEquals(ByHandle(move.Handle), move.Group))
             {
@@ -1373,7 +1449,30 @@ namespace IFZ.ModPack
                 if (active && NetOrders.WithdrawGroundOrder(move.Group, move.Order)) LastTarget.Remove(move.Id);
             }
             heard.Prediction = null;
-            return false;
+            // The native queue may have started a Shift-queued order in the meantime.
+            return heard.Queued.Count > 0 && HoldingMove(heard, now);
+        }
+
+        private static LocalMove StartedQueuedMove(FollowTarget heard, float now)
+        {
+            for (int i = 0; i < heard.Queued.Count; i++)
+            {
+                LocalMove queued = heard.Queued[i];
+                if (queued.Owner != NetPatches.CurrentSeat || !NetCoop.OwnsSquad(queued.Owner, queued.Handle)
+                    || !ReferenceEquals(ByHandle(queued.Handle), queued.Group)) continue;
+                if (!ReferenceEquals(GameBridge.Member(queued.Group, "CurrentOrder"), queued.Order)) continue;
+                heard.Queued.RemoveAt(i);
+                queued.Waiting = false;
+                queued.Started = now;
+                queued.Until = now + (queued.Accepted ? SettleDelaySeconds : .5f);
+                return queued;
+            }
+            return null;
+        }
+
+        private static object QueueOf(object group)
+        {
+            return GameBridge.Member(GameBridge.Member(group, "OrdersHandlers"), "OrdersQueue");
         }
 
         internal static void ResolveLocalMove(LocalMove move, bool accepted)
@@ -1382,7 +1481,8 @@ namespace IFZ.ModPack
                 || !ReferenceEquals(ByHostId(move.Id), move.Group)
                 || !ReferenceEquals(ByHandle(move.Handle), move.Group)) return;
             FollowTarget heard;
-            bool latest = FollowTargets.TryGetValue(move.Id, out heard) && ReferenceEquals(heard.Prediction, move);
+            bool tracked = FollowTargets.TryGetValue(move.Id, out heard);
+            bool latest = tracked && (ReferenceEquals(heard.Prediction, move) || heard.Queued.Contains(move));
             if (accepted)
             {
                 move.Accepted = true;
@@ -1393,7 +1493,11 @@ namespace IFZ.ModPack
                 }
                 return;
             }
-            if (latest) heard.Prediction = null;
+            if (tracked)
+            {
+                if (ReferenceEquals(heard.Prediction, move)) heard.Prediction = null;
+                else heard.Queued.Remove(move);
+            }
             if (NetOrders.WithdrawGroundOrder(move.Group, move.Order) && !move.Waiting && heard != null
                 && heard.Prediction == null && heard.HasPosition)
                 MoveMirror(move.Id, move.Group, heard);

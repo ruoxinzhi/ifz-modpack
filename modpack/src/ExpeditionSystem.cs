@@ -237,7 +237,10 @@ namespace IFZ.ModPack
             _subtractHp = health == null
                 ? null
                 : health.GetMethod("SubtractHp", BindingFlags.Public | BindingFlags.Instance);
-            _woundReason = EnumValue(_subtractHp, 1, "Enemy");
+            // An expedition mishap is not an enemy hit. The native reason decides who the game
+            // credits with the death (objective kill counts, group death attribution, analytics),
+            // so the unattributed reason keeps a scavenging accident out of the kill tallies.
+            _woundReason = EnumValue(_subtractHp, 1, "None");
             int applied = 0;
 
             // 1. entering a tile: remember where the squad is so depth is available to (2) and (3).
@@ -421,9 +424,12 @@ namespace IFZ.ModPack
                 if (GameBridge.HpOf(health) <= 0f) continue;
                 if (_infection == null || !_infection.Enabled) continue;
                 if (_s.InfectionChanceOnInjury <= 0f) continue;
+                // The case enters the shared infection system at the configured bite severity;
+                // a hardcoded value silently ignored the player's own Infection settings.
+                if (_infection.SeverityPerBite <= 0f) continue;
                 if (UnityEngine.Random.value >= _s.InfectionChanceOnInjury) continue;
                 float incubation = _infection.IncubationHours * GameBridge.HourSeconds;
-                if (InfectionControl.Infect(health, character, 0.25f, GameBridge.Now,
+                if (InfectionControl.Infect(health, character, _infection.SeverityPerBite, GameBridge.Now,
                         incubation, GameBridge.HourSeconds, _infection))
                     ExpeditionControl.OnInfection();
             }

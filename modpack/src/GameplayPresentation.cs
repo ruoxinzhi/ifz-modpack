@@ -772,7 +772,7 @@ namespace IFZ.ModPack
                     .Append("；至多 ").Append(spec.CloseRangeMeters).Append(" 米时伤害 -").Append(Percent(spec.CloseRangePenalty)).Append("。");
                 else if (role == 2) body.Append(" 近战伤害 +").Append(Percent(spec.BreacherMeleeBonus)).Append("，承伤 -").Append(Percent(spec.BreacherIncomingReduction)).Append("。");
                 else if (role == 3) body.Append(" 承伤 -").Append(Percent(spec.AnchorIncomingReduction)).Append("。");
-                else body.Append(" 远程或近战击杀达到 ").Append(spec.KillsToSpecialise).Append(" 次，或受击达到 ").Append(spec.HitsToAnchor).Append(" 次时形成专精。");
+                else body.Append(" 远程或近战击杀达到 ").Append(spec.KillsToSpecialise).Append(" 次，或受伤达到 ").Append(spec.HitsToAnchor).Append(" 次（实际掉血，护甲完全挡住不计）时形成专精。");
                 body.Append(" 同队每多一种专精伤害增加 ").Append(Percent(spec.SquadSynergyBonus)).Append("，最多计 ").Append(spec.SquadSynergyMaxRoles).Append(" 种。");
             }
             return body.ToString().Trim();

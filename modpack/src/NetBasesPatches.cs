@@ -233,6 +233,7 @@ namespace IFZ.ModPack
             NetCoop.Enter(owner);
             NetAdopt.NativeMutation before = null;
             bool nativeCompleted = false;
+            object previous = null;
             try
             {
                 string id = _getId == null ? null : _getId.Invoke(building, null) as string;
@@ -254,6 +255,18 @@ namespace IFZ.ModPack
                 object draft = datas == null || _getDraftById == null
                     ? null : _getDraftById.Invoke(datas, new object[] { "bld_hq" });
                 if (draft == null) return "找不到基地蓝图";
+                object warehouse = null;
+                NetBases.Base home = NetBases.Of(owner);
+                if (home != null && home.Key != id)
+                {
+                    previous = GameBridge.Alive(home.Structure) ? home.Structure : FindBuilding(home.Key);
+                    if (!GameBridge.Alive(previous) || NetHeadquarters.Key(previous) != home.Key
+                        || !CompletedHeadquarters(previous))
+                        return "请等原总部恢复正常后再迁移";
+                    warehouse = _getDraftById.Invoke(datas, new object[] { "bld_warehouse" });
+                    if (warehouse == null || GameBridge.Method(previous.GetType(), "SetDraft", 1) == null)
+                        return "无法将原总部转为仓库，迁移已取消";
+                }
 
                 if (_styleEnum == null) return "改造样式接口缺失";
                 object style = Enum.Parse(_styleEnum, horizontal ? "Horizontal" : "Vertical");
@@ -283,15 +296,16 @@ namespace IFZ.ModPack
                 }
                 if (!CompletedHeadquarters(building)) throw new InvalidOperationException("原生总部改造未完成");
                 nativeCompleted = true;
-                if (!NetBuild.CompleteOwnedStructure(building)) return "总部库房登记失败";
+                if (!NetBuild.CompleteOwnedStructure(building)) throw new InvalidOperationException("总部库房登记失败");
                 if (owner != (NetBases.HostSeat ?? "p0"))
                 {
                     string population = NetPopulation.EnsureInitialized(owner, building);
-                    if (population != null) return population;
+                    if (population != null) throw new InvalidOperationException(population);
                 }
 
                 float x, z;
                 ReadPosition(building, out x, out z);
+                if (previous != null) RetireHeadquarters(previous, warehouse, owner);
                 NetBases.Base registered = NetBases.Register(id, owner, x, z, building);
                 if (registered == null) return "总部登记失败，请重新选择";
                 registered.Partial = partialValue;
@@ -303,7 +317,7 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
-                if (before != null && !nativeCompleted)
+                if (before != null && (!nativeCompleted || previous != null && CompletedHeadquarters(previous)))
                 {
                     float x, z; ReadPosition(building, out x, out z);
                     return NetAdopt.StartFailure(before, "认领失败：", e, "bld_hq", x, z, false);
@@ -317,6 +331,50 @@ namespace IFZ.ModPack
         {
             return object.Equals(GameBridge.Member(building, "IsHq"), true)
                 && object.Equals(GameBridge.Member(building, "IsDone"), true);
+        }
+
+        // A moved-away row in NetBases is not enough: native UI, training and
+        // HqController also consult the actual draft. Keep the old building and
+        // its contents; never run a second build, refund or starting grant here.
+        internal static void RetireHeadquarters(object building, object warehouse, string owner)
+        {
+            if (!Equals(GameBridge.Member(building, "IsHq"), true)) return;
+            if (!NetTreasury.RetireStockroom(building, owner))
+                throw new InvalidOperationException("原总部库房无法注销");
+            object original = GameBridge.Stockrooms();
+            if (original != null) NetEconomy.BindStructure(building, original);
+            RetireTrainingModule(building);
+            var set = GameBridge.Method(building.GetType(), "SetDraft", 1);
+            if (warehouse == null || set == null) throw new InvalidOperationException("原总部无法转为仓库");
+            try { set.Invoke(building, new[] { warehouse }); }
+            catch (TargetInvocationException)
+            {
+                if (!ReferenceEquals(GameBridge.Member(building, "Draft"), warehouse)) throw;
+                ModPackLog.Warn("HQ relocation: warehouse draft committed before native callback failed");
+            }
+            if (!Equals(GameBridge.Member(building, "IsHq"), false))
+                throw new InvalidOperationException("原总部仍在使用总部蓝图");
+            NetAdopt.RememberRetired(building, "bld_warehouse");
+            string key = NetHeadquarters.Key(building);
+            if (Equals(GameBridge.Member(building, "IsClaimedByPlayer"), true))
+            {
+                MethodInfo unclaim = GameBridge.Method(building.GetType(), "MarkAsUnclaimedByPlayer", 0);
+                if (unclaim == null) throw new InvalidOperationException("原总部无法解除占用");
+                unclaim.Invoke(building, null);
+            }
+            if (Equals(GameBridge.Member(building, "IsClaimedByPlayer"), true))
+                throw new InvalidOperationException("原总部仍被占用");
+            if (!NetBases.Release(key, owner))
+                throw new InvalidOperationException("原总部记录无法释放");
+            NetCoop.ForgetStructure(key, owner);
+            NetStructureOrders.StructureRemoved(key);
+            try
+            {
+                object hq = GameBridge.Resolve("Controllers.HqController");
+                if (hq != null) GameBridge.Method(hq.GetType(), "OnStructureStateChanged", 1)?.Invoke(hq, new[] { building });
+                GameBridge.Method(building.GetType(), "InvokeRefreshUI", 0)?.Invoke(building, null);
+            }
+            catch (Exception e) { ModPackLog.Warn("HQ relocation refresh: " + e.GetBaseException().Message); }
         }
 
         private static bool HasIncompleteHeadquarters(string owner, string selectedKey)
@@ -381,6 +439,13 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(key)) return null;
             object controller = GameBridge.Resolve("Controllers.BuildingsController");
             if (controller == null) return null;
+            IDictionary index = GameBridge.Member(controller, "BuildingsToId") as IDictionary;
+            long id;
+            if (index != null && long.TryParse(key, out id))
+            {
+                object candidate = index[id];
+                return GameBridge.Alive(candidate) && NetHeadquarters.Key(candidate) == key ? candidate : null;
+            }
             PropertyInfo property = controller.GetType().GetProperty("Buildings");
             IEnumerable buildings = property == null ? null : property.GetValue(controller, null) as IEnumerable;
             if (buildings == null) return null;
@@ -592,6 +657,22 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("two-base swarm split failed: " + e.Message);
                 return true;
             }
+        }
+
+        private static void RetireTrainingModule(object building)
+        {
+            object creator = GameBridge.Resolve("Gameplay.Units.SquadCreatorController");
+            if (!GameBridge.Alive(creator)) return;
+            IList structures = GameBridge.Member(creator, "StructuresWithSquadCreator") as IList;
+            if (structures == null || !structures.Contains(building)) return;
+            GameBridge.Method(creator.GetType(), "RemoveStructureWithSquadCreator", 1)?
+                .Invoke(creator, new[] { building });
+            object squads = GameBridge.Resolve("Gameplay.Units.SquadsController");
+            if (!GameBridge.Alive(squads)) return;
+            MethodInfo decrease = null;
+            for (Type type = building.GetType(); type != null && decrease == null; type = type.BaseType)
+                decrease = squads.GetType().GetMethod("DecreaseMaxSquadCount", new[] { type });
+            if (decrease != null) decrease.Invoke(squads, new[] { building });
         }
 
         /// <summary>

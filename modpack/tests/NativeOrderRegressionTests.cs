@@ -5,9 +5,15 @@ using IFZ.ModPack;
 
 internal static class NativeOrderRegressionTests
 {
-    private sealed class Group { public int Handle; public Handler OrdersHandlers { get; } = new Handler(); }
+    private sealed class Group
+    {
+        public int Handle;
+        public Group() { OrdersHandlers._group = this; }
+        public Handler OrdersHandlers { get; } = new Handler();
+    }
     private sealed class Handler
     {
+        public Group _group;
         public int Calls; public string Owner; public object Order; public bool ClearOrders, OverrideClearByShifting;
         public void GiveOrder(object order, bool clearOrders = true, bool overrideClearByShifting = true)
         { Calls++; Owner = NetCoop.CurrentOwner; Order = order; ClearOrders = clearOrders; OverrideClearByShifting = overrideClearByShifting; }
@@ -111,6 +117,7 @@ internal static class NativeOrderRegressionTests
             }
             finally { NetBases.Import(bases); }
             CheckConvoyEntry(mine, check);
+        CheckDirectGiveOrderRouting(check);
         }
         finally
         {
@@ -123,6 +130,157 @@ internal static class NativeOrderRegressionTests
 
     private static bool Accepted(NetMessage message)
     { var r = new NetReader(message.Payload); r.U16(); return r.Bool(); }
+
+    private static void CheckDirectGiveOrderRouting(Action<string, bool, string> check)
+    {
+        const BindingFlags staticHidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var orderGroup = typeof(NetOrders).GetField("_orderGroup", staticHidden);
+        var mirror = typeof(NetOrders).GetField("_mirror", staticHidden);
+        var groundDepth = typeof(NetOrders).GetField("_groundInputDepth", staticHidden);
+        var areaDepth = typeof(NetOrders).GetField("_areaSearchDepth", staticHidden);
+        object oldOrderGroup = orderGroup.GetValue(null);
+        object oldMirror = mirror.GetValue(null), oldGroundDepth = groundDepth.GetValue(null);
+        object oldArea = areaDepth.GetValue(null);
+        var oldActive = NetOrders.Active; var oldGuest = NetOrders.GuestMode;
+        var oldCanSend = NetOrders.CanSend; var oldCanControl = NetOrders.CanControl;
+        var oldHandle = NetOrders.HandleOf; var oldIntent = NetOrders.SendIntent;
+        var oldSendGround = NetOrders.SendGround; var oldVehicles = NetVehicleRepairs.Snapshot;
+        UnityEngine.Object[] oldScenes;
+        bool hadScenes = UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
+        string oldOwner = NetCoop.CurrentOwner;
+        var group = new Group();
+        int handle = NetHost.HandleOf(group);
+        var intents = new List<NetOrders.Intent>();
+        var grounds = new List<NetOrders.GroundMove>();
+        try
+        {
+            NetCoop.BindSquad(handle, "p2");
+            NetOrders.Active = () => true; NetOrders.GuestMode = () => true;
+            NetOrders.CanSend = () => true; NetOrders.CanControl = _ => true;
+            NetOrders.HandleOf = _ => handle;
+            NetOrders.SendIntent = intents.Add;
+            NetOrders.SendGround = move => { grounds.Add(move); return true; };
+            orderGroup.SetValue(null, typeof(Handler).GetField("_group",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public));
+            mirror.SetValue(null, 0); groundDepth.SetValue(null, 0); areaDepth.SetValue(null, 0);
+
+            Func<object, byte, string, int> route = (order, kind, key) =>
+            {
+                intents.Clear(); grounds.Clear(); NetOrders.GroundMove state = null;
+                bool native = NetOrders.GroundOrderPrefix(group.OrdersHandlers, order,
+                    true, false, false, ref state);
+                return !native && intents.Count == 1 && intents[0].Kind == kind
+                    && (key == null || intents[0].StructureKey == key) ? 1 : 0;
+            };
+            var building = new Building();
+            var vehicle = new Gameplay.Vehicles.Vehicle { Id = "car-x" };
+            var swarm = new Gameplay.Units.Swarms.Swarm { Id = "swarm-x" };
+            var virtualGroup = new Gameplay.Units.Virtual.VirtualGroup { ID = "virtual-x" };
+            var attackInfo = new Gameplay.Units.Orders.AttackOnGroundInfo(
+                new UnityEngine.Vector3(4f, 5f, 6f), Gameplay.GameResources.ResourceID.res_ammo, 3.5f);
+            check("Native order direct: single-squad return-to-HQ is sent to the host",
+                route(new Gameplay.Units.Orders.MoveToBuildingOrder(building), 8, "target-building") == 1,
+                "ordinary GoToHQ must not stay local");
+            check("Native order direct: single-squad disband is sent to the host",
+                route(new Gameplay.Units.Orders.DisbandOrder(), 5, "") == 1,
+                "single-squad disband must not stay local");
+            check("Native order direct: replenish is sent to the host",
+                route(new Gameplay.Units.Orders.ReplenishOrder(), 9, "") == 1,
+                "replenish must not stay local");
+            check("Native order direct: vehicle boarding is sent with the selected vehicle",
+                route(new Gameplay.Units.Orders.BoardVehicleOrder(vehicle), 10, "car-x") == 1,
+                "boarding must not stay local");
+            check("Native order direct: swarm attack is sent with the swarm identity",
+                route(new Gameplay.Units.Orders.AttackSwarmOrder(swarm), 11, "swarm-x") == 1,
+                "swarm attack must not stay local");
+            check("Native order direct: virtual-group attack is sent with the group identity",
+                route(new Gameplay.Units.Orders.AttackVirtualGroupOrder(virtualGroup), 12, "virtual-x") == 1,
+                "virtual-group attack must not stay local");
+            int attack = route(new Gameplay.Units.Orders.AttackOnGroundOrder(attackInfo), 13, "");
+            check("Native order direct: ground attack preserves target, radius and weapon",
+                attack == 1 && Convert.ToSingle(GameBridge.Member(intents[0], "X")) == 4f
+                && Convert.ToSingle(GameBridge.Member(intents[0], "Y")) == 5f
+                && Convert.ToSingle(GameBridge.Member(intents[0], "Z")) == 6f
+                && Convert.ToSingle(GameBridge.Member(intents[0], "Radius")) == 3.5f
+                && Convert.ToString(GameBridge.Member(intents[0], "Weapon")) == "res_ammo",
+                "ground attack must carry its native targeting data");
+            intents.Clear(); grounds.Clear(); NetOrders.GroundMove moveState = null;
+            bool moveNative = NetOrders.GroundOrderPrefix(group.OrdersHandlers,
+                new Gameplay.Units.Orders.MoveOrder(new UnityEngine.Vector3(8f, 0f, 9f)),
+                true, false, true, ref moveState);
+            check("Native order direct: a native simulation MoveOrder outside a player click is not echoed",
+                moveNative && grounds.Count == 0 && moveState == null && intents.Count == 0,
+                "ground=" + grounds.Count);
+
+            // The host must reconstruct the typed orders rather than accepting a kind byte.
+            NetOrders.GuestMode = () => false; NetCoop.Enter("p2");
+            NetOrders.HandleOf = _ => handle;
+            var scene = new Zenject.SceneContext();
+            scene.Container.Values[typeof(Controllers.BuildingsController)] =
+                new Controllers.BuildingsController { Buildings = new[] { building } };
+            var spawner = new Gameplay.Units.Spawning.SwarmSpawner();
+            spawner.StubSwarms.Add(swarm);
+            var virtuals = new Gameplay.Units.Enemy.VirtualGroupsController();
+            virtuals.Created.Add(virtualGroup);
+            scene.Container.Values[typeof(Gameplay.Units.Spawning.SwarmSpawner)] = spawner;
+            scene.Container.Values[typeof(Gameplay.Units.Enemy.VirtualGroupsController)] = virtuals;
+            UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+            NetVehicleRepairs.Snapshot = () => new List<object> { vehicle };
+            GameBridge.ClearResolveCache();
+            string moveError = NetOrders.ExecuteIntent(new NetOrders.Intent
+            { Kind = 8, Handle = handle, StructureKey = "target-building", Queued = true });
+            var moveOrder = group.OrdersHandlers.Order as Gameplay.Units.Orders.MoveToBuildingOrder;
+            check("Native order direct: host builds a return-to-HQ order without a click position",
+                moveError == null && moveOrder != null && !moveOrder.MoveToPosition.HasValue,
+                "error=" + (moveError ?? "none"));
+            string replenishError = NetOrders.ExecuteIntent(new NetOrders.Intent
+            { Kind = 9, Handle = handle, Queued = true });
+            check("Native order direct: host builds the native replenish order",
+                replenishError == null && group.OrdersHandlers.Order is Gameplay.Units.Orders.ReplenishOrder,
+                "error=" + (replenishError ?? "none"));
+            string boardError = NetOrders.ExecuteIntent(new NetOrders.Intent
+            { Kind = 10, Handle = handle, StructureKey = "car-x", Queued = true });
+            check("Native order direct: host resolves the selected vehicle for boarding",
+                boardError == null && group.OrdersHandlers.Order is Gameplay.Units.Orders.BoardVehicleOrder
+                && ReferenceEquals(((Gameplay.Units.Orders.BoardVehicleOrder)group.OrdersHandlers.Order).Vehicle, vehicle),
+                "error=" + (boardError ?? "none"));
+            string swarmError = NetOrders.ExecuteIntent(new NetOrders.Intent
+            { Kind = 11, Handle = handle, StructureKey = "swarm-x", Queued = true });
+            check("Native order direct: host resolves the swarm identity for attack",
+                swarmError == null && group.OrdersHandlers.Order is Gameplay.Units.Orders.AttackSwarmOrder
+                && ReferenceEquals(((Gameplay.Units.Orders.AttackSwarmOrder)group.OrdersHandlers.Order).Swarm, swarm),
+                "error=" + (swarmError ?? "none"));
+            string virtualError = NetOrders.ExecuteIntent(new NetOrders.Intent
+            { Kind = 12, Handle = handle, StructureKey = "virtual-x", Queued = true });
+            check("Native order direct: host resolves the virtual group identity for attack",
+                virtualError == null && group.OrdersHandlers.Order is Gameplay.Units.Orders.AttackVirtualGroupOrder
+                && ReferenceEquals(((Gameplay.Units.Orders.AttackVirtualGroupOrder)group.OrdersHandlers.Order).VirtualGroup, virtualGroup),
+                "error=" + (virtualError ?? "none"));
+            string groundError = NetOrders.ExecuteIntent(new NetOrders.Intent
+            { Kind = 13, Handle = handle, X = 4f, Y = 5f, Z = 6f, Radius = 3.5f, Weapon = "res_ammo", Queued = true });
+            var groundOrder = group.OrdersHandlers.Order as Gameplay.Units.Orders.AttackOnGroundOrder;
+            check("Native order direct: host reconstructs the ground-attack order",
+                groundError == null && groundOrder != null
+                && groundOrder.Info.AttackPoint.x == 4f && groundOrder.Info.AttackPoint.y == 5f
+                && groundOrder.Info.AttackPoint.z == 6f && groundOrder.Info.Radius == 3.5f
+                && groundOrder.Info.AttackableAccessoryResourceWeaponID
+                    == Gameplay.GameResources.ResourceID.res_ammo,
+                "error=" + (groundError ?? "none"));
+        }
+        finally
+        {
+            NetOrders.Active = oldActive; NetOrders.GuestMode = oldGuest;
+            NetOrders.CanSend = oldCanSend; NetOrders.CanControl = oldCanControl;
+            NetOrders.HandleOf = oldHandle; NetOrders.SendIntent = oldIntent; NetOrders.SendGround = oldSendGround;
+            NetVehicleRepairs.Snapshot = oldVehicles;
+            orderGroup.SetValue(null, oldOrderGroup); mirror.SetValue(null, oldMirror);
+            groundDepth.SetValue(null, oldGroundDepth); areaDepth.SetValue(null, oldArea);
+            NetCoop.ForgetSquad(handle); NetHost.ForgetGroup(group); NetCoop.Enter(oldOwner);
+            if (hadScenes) UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
+            else UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            GameBridge.ClearResolveCache(); intents.Clear(); grounds.Clear();
+        }
+    }
 
     private static void CheckConvoyEntry(Group group, Action<string, bool, string> check)
     {
@@ -183,13 +341,49 @@ internal static class NativeOrderRegressionTests
 
 namespace Gameplay.Units.Orders
 {
-    public sealed class MoveToBuildingOrder { public MoveToBuildingOrder(object building) { } }
+    public sealed class MoveToBuildingOrder
+    {
+        public readonly object Building;
+        public UnityEngine.Vector3? MoveToPosition;
+        public MoveToBuildingOrder(object building) { Building = building; }
+    }
     public sealed class MoveToConvoyStructureOrder
     {
         public readonly Gameplay.Rebuilding.Towers.ConvoyStructure ConvoyStructure;
         public UnityEngine.Vector3? ClickPosition;
         public MoveToConvoyStructureOrder(Gameplay.Rebuilding.Towers.ConvoyStructure convoyStructure, bool isForExchange = false)
         { ConvoyStructure = convoyStructure; }
+    }
+    public sealed class DisbandOrder { }
+    public sealed class ReplenishOrder { }
+    public sealed class BoardVehicleOrder
+    {
+        public readonly Gameplay.Vehicles.Vehicle Vehicle;
+        public BoardVehicleOrder(Gameplay.Vehicles.Vehicle vehicle) { Vehicle = vehicle; }
+    }
+    public sealed class AttackSwarmOrder
+    {
+        public readonly Gameplay.Units.Swarms.Swarm Swarm;
+        public AttackSwarmOrder(Gameplay.Units.Swarms.Swarm swarm) { Swarm = swarm; }
+    }
+    public sealed class AttackVirtualGroupOrder
+    {
+        public readonly Gameplay.Units.Virtual.VirtualGroup VirtualGroup;
+        public AttackVirtualGroupOrder(Gameplay.Units.Virtual.VirtualGroup group) { VirtualGroup = group; }
+    }
+    public sealed class AttackOnGroundInfo
+    {
+        public readonly UnityEngine.Vector3 AttackPoint;
+        public readonly Gameplay.GameResources.ResourceID AttackableAccessoryResourceWeaponID;
+        public readonly float Radius;
+        public AttackOnGroundInfo(UnityEngine.Vector3 point,
+            Gameplay.GameResources.ResourceID weapon, float radius)
+        { AttackPoint = point; AttackableAccessoryResourceWeaponID = weapon; Radius = radius; }
+    }
+    public sealed class AttackOnGroundOrder
+    {
+        public readonly AttackOnGroundInfo Info;
+        public AttackOnGroundOrder(AttackOnGroundInfo info) { Info = info; }
     }
 }
 
@@ -206,4 +400,12 @@ namespace Gameplay.Rebuilding.Towers
         public ConvoyStructure GetById(string id)
         { return ConvoyStructures.Find(convoy => string.Equals(convoy.Id, id, StringComparison.InvariantCultureIgnoreCase)); }
     }
+}
+
+namespace Gameplay.Vehicles
+{
+public sealed class Vehicle
+{
+public string Id { get; set; }
+}
 }

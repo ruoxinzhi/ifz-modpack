@@ -287,6 +287,8 @@ namespace IFZ.ModPack
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
         private static SpecializationSection _s;
+        private static bool _subtractHooked;
+        private static int _damageDepth;
 
         public static bool Applied { get { return _applied; } }
 
@@ -338,10 +340,33 @@ namespace IFZ.ModPack
             if (receiveDamage != null)
             {
                 Harmony.Patch(receiveDamage, new HarmonyMethod(
-                    typeof(SpecPatches).GetMethod("ReceiveDamagePrefix",
-                        BindingFlags.Public | BindingFlags.Static)), null);
+                        typeof(SpecPatches).GetMethod("ReceiveDamagePrefix",
+                            BindingFlags.Public | BindingFlags.Static)),
+                    null, null, new HarmonyMethod(
+                        typeof(SpecPatches).GetMethod("ReceiveDamageFinalizer",
+                            BindingFlags.Public | BindingFlags.Static)));
                 applied++;
             }
+
+            // The reduction belongs to whoever really loses HP, so it is applied where the
+            // native code subtracts it. Without that hook it falls back to the entry point.
+            _subtractHooked = false;
+            try
+            {
+                MethodInfo subtractHp = character.GetMethod("SubtractHp",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (subtractHp != null && subtractHp.ReturnType == typeof(void)
+                    && subtractHp.GetParameters().Length >= 1
+                    && subtractHp.GetParameters()[0].ParameterType == typeof(float))
+                {
+                    Harmony.Patch(subtractHp, new HarmonyMethod(
+                        typeof(SpecPatches).GetMethod("SubtractHpPrefix",
+                            BindingFlags.Public | BindingFlags.Static)), null);
+                    _subtractHooked = true;
+                    applied++;
+                }
+            }
+            catch (Exception e) { ModPackLog.Warn("specialisation reduction hook unavailable: " + e.Message); }
 
             _applied = applied > 0;
             ModPackLog.Info("specialisation layer armed: hooks=" + applied
@@ -365,12 +390,14 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("specialisation unpatch failed: " + e.Message); }
             _applied = false;
+            _subtractHooked = false;
             _s = null;
         }
 
         public static void ResetSession()
         {
             SpecControl.Reset();
+            _damageDepth = 0;
         }
 
         /// <summary>Role bonus plus squad synergy on the attacker's damage.</summary>
@@ -413,9 +440,15 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.VerboseInfo("specialisation kill hook: " + e.Message); }
         }
 
-        /// <summary>Wounds are recorded here; the Anchor reduction also applies here.</summary>
-        public static void ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith = null, object[] __args = null)
+        /// <summary>
+        /// Samples the victim's HP before the native settlement. Armour, immunity and a
+        /// protector all end without this character losing HP, so the wound is counted
+        /// afterwards from the real difference and the reduction is applied at SubtractHp.
+        /// </summary>
+        public static void ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith,
+            object[] __args, out object[] __state)
         {
+            __state = null;
             if (!_applied || _s == null || !NetPatches.WorldAuthority
                 || __instance == null || dmg <= 0f) return;
             if (!NativeCompatibility.DamageAllowed(__instance, attackedWith, __args)) return;
@@ -425,12 +458,51 @@ namespace IFZ.ModPack
                 GameBridge.Track(__instance);
                 object health = GameBridge.HealthOf(__instance);
                 if (health == null) return;
-                float multiplier = SpecControl.IncomingMultiplierFor(health, _s);
-                if (multiplier < 0.999f) dmg *= multiplier;
+                if (!_subtractHooked)
+                {
+                    float multiplier = SpecControl.IncomingMultiplierFor(health, _s);
+                    if (multiplier < 0.999f) dmg *= multiplier;
+                }
+                float before = GameBridge.HpOf(health);
+                _damageDepth++;
+                __state = new object[] { health, before };
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("specialisation wound hook: " + e.Message); }
+        }
+
+        /// <summary>Only real HP loss is a wound; this also ends the SubtractHp window.</summary>
+        public static void ReceiveDamageFinalizer(object __instance, object[] __state)
+        {
+            if (__state == null) return;
+            _damageDepth--;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __instance == null) return;
+            try
+            {
+                object health = __state[0];
+                if (!(GameBridge.HpOf(health) < (float)__state[1])) return;
                 int role = SpecControl.RecordHit(health, __instance, _s);
                 if (role > 0) Announce(__instance, role);
             }
             catch (Exception e) { ModPackLog.VerboseInfo("specialisation wound hook: " + e.Message); }
+        }
+
+        /// <summary>
+        /// Anchor and Breacher reductions apply to the character that really loses HP:
+        /// a protected squad leader hands the hit to its protector, whose own hook decides.
+        /// </summary>
+        public static void SubtractHpPrefix(object __instance, ref float amount)
+        {
+            if (_damageDepth <= 0 || !_applied || _s == null || !NetPatches.WorldAuthority
+                || __instance == null || amount <= 0f) return;
+            try
+            {
+                if (!GameBridge.IsPlayer(__instance)) return;
+                object health = GameBridge.HealthOf(__instance);
+                if (health == null) return;
+                float multiplier = SpecControl.IncomingMultiplierFor(health, _s);
+                if (multiplier < 0.999f) amount *= multiplier;
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("specialisation reduction hook: " + e.Message); }
         }
 
         private static void Announce(object character, int role)

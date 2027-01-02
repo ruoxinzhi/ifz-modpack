@@ -45,7 +45,7 @@
 **机制**
 - **击杀记账**：`CharacterFightHandler.OnSuccessfulAttack` 后检查目标是否真的死亡，给攻击者记 1 杀。
 - **军衔**：`Rank1/2/3Kills` 三档，每级 +`DamageBonusPerRank` 伤害（写回 `GetDamage`）。
-- **压力**：`Character.ReceiveDamage` 每受一次伤按「损失血量比例 × `StressPerDamageFraction`」累积，上限 `MaxStress`。
+- **压力**：`Character.ReceiveDamage` 按**实际掉血**的「损失血量比例 × `StressPerDamageFraction`」累积，上限 `MaxStress`。钩子是 prefix + finalizer：护甲完全挡住、编队拒绝结算、队友替挡这三种结局都不掉血，因此不计压力；溢出伤害只算到最后 1 点为止。
 - **崩溃**：压力 ≥ `ShellShockAt` 触发 `ShellShockSeconds` 的「炮击休克」，期间 `CanAttackThisFrame` 直接返回 false（打不出子弹），压力同时 ×0.6。
 - **恢复**：不在挨打时按 `StressDecayPerHour` 自然回落；高压力同时降低工作效率（`StressEfficiencyPenalty`）。
 
@@ -119,11 +119,11 @@
 |---|---|---|
 | `Sharpshooter` 精准射手 | 远程击杀 ≥ `KillsToSpecialise` 且多于近战击杀 | ≥`LongRangeMeters` 伤害 +`LongRangeBonus`；≤`CloseRangeMeters` 伤害 −`CloseRangePenalty`；近战无加成 |
 | `Breacher` 突击手 | 近战击杀 ≥ `KillsToSpecialise` 且多于远程击杀 | 近战伤害 +`BreacherMeleeBonus`，受伤 −`BreacherIncomingReduction` |
-| `Anchor` 坚守者 | 累计挨打 ≥ `HitsToAnchor`（不分击杀） | 受伤 −`AnchorIncomingReduction`——就是放在栅栏上那个位置的人 |
+| `Anchor` 坚守者 | 累计受伤 ≥ `HitsToAnchor`（不分击杀；按实际掉血计，护甲完全挡住、队友替挡都不计） | 受伤 −`AnchorIncomingReduction`——就是放在栅栏上那个位置的人 |
 
 **小队协同**：通过 `Character.IGroup → Group.Characters` 扫描同队成员的专精，不同专精每多一种，全队伤害 +`SquadSynergyBonus`（最多 `SquadSynergyMaxRoles` 种）。扫描结果按队伍缓存 5 秒游戏时间，不会每发子弹都走一遍反射。
 
-落点：`CharacterFightHandler.GetDamage`（攻击方加/减益 + 协同）、`Character.ReceiveDamage`（受伤减免 + 记挨打）、`CharacterFightHandler.OnSuccessfulAttack`（记击杀，且只在目标确实死亡时）。
+落点：`CharacterFightHandler.GetDamage`（攻击方加/减益 + 协同）、`Character.ReceiveDamage`（结算前后按实际掉血记受伤）、`Character.SubtractHp`（实际掉血者的受伤减免）、`CharacterFightHandler.OnSuccessfulAttack`（记击杀，且只在目标确实死亡时）。
 
 配置要点：`KillsToSpecialise=5`、`HitsToAnchor=30`、`LongRangeBonus=0.22`、`CloseRangePenalty=0.10`、`BreacherMeleeBonus=0.25`、`AnchorIncomingReduction=0.18`、`SquadSynergyBonus=0.05`。
 
@@ -234,7 +234,9 @@
 - 把天线往前推一格，下一趟更肥，但回来的尸潮更大、路上更久；
 - 暴雪天出门，搜刮慢三成、战利品少两成，但尸潮也更容易撞上；
 - 老兵（`VeterancyControl` 军衔）回来的伤更少；新兵跑远路是真会死人；
-- 受伤走 `Health.SubtractHp`，感染走 `InfectionControl.Infect`，没有另造一套生命系统。
+- 受伤走 `Health.SubtractHp`，感染走 `InfectionControl.Infect`，没有另造一套生命系统；
+- 死因写 `SubtractionHpReason.None`：远征意外不是敌人击杀，原生的击杀计数与阵亡归因不会把它算进战绩；
+- 感染严重度取 `Infection.SeverityPerBite`（配置为 0 时不产生病例），不再写死数值。
 
 **配置要点**（`Expedition` 段）：`TilesPerDepthStep=2`、`MaxDepthSteps=8`、`DepthLootPerStep=0.10`、`MaxLootBonus=0.80`、`InjuryChanceBase=0.10`、`InjuryChancePerStep=0.02`、`InjuryHpFraction=0.15`。`vanilla-plus` 档默认关，其余三档开启；`hardcore` 档更陡（1.5 格/档、尸潮 +20%/档、伤病更高）。
 
@@ -339,6 +341,12 @@
 - 角色：`Fraction`（Player 判定）、`Type`（Infected 判定）、`Health`、`WorkerEfficiencyModifier`。
 - 单例：优先走 Zenject `ProjectContext.Container.Resolve`；场景上下文取不到时，用被 patch 的实例方法（`StockroomsController.GetResourceQuantity`、`CitizensController.get_Citizens`）**捕获活实例**作为兜底。
 - 资源：`ResourceID` / `ResourceAddReason` 枚举按名反射，`ForceAddResource` / `TryRemoveResource` / `GetResourceQuantity`。
+
+## 战斗深度层：结算与存档（2027-01-02 审计修复）
+
+- **坚守按实际掉血结算**：`Character.ReceiveDamage` 的 prefix 只改伤害并记下结算前的血量，finalizer 在原生结算后判断是否真的掉血。真掉血才计入 `Saves`；被护甲或队友完全挡下的致命一击会**退还冷却**，下一次致命伤仍然生效。士兵已经站在 1 血时，坚守会把这一击清零——这算一次救援而不是被挡下，冷却照常消耗（否则 1 血会变成永久护盾）。
+- **装弹封锁按原生选枪**：弹匣打空后，原生攻击会在 `CanAttackThisFrame` 之后用 `SelectWeaponToUseByReach` 按射程选武器。封锁前先问同一个选择器：选出的武器是近战就不封锁，枪械或未知武器才封锁（`AttackOnGround` 显式传入的武器优先）。
+- **战斗状态进存档**：流血叠层、压制剩余次数、弹匣已打子弹与装填剩余时间、坚守冷却剩余时间随 `gameplay.json` 的 `Combat` 段保存（按人物 id），读档时原样恢复；旧档没有这一段时只清空本层状态。恢复时流血时钟从读档时刻重新起算，不追缴关游戏期间的时间。
 
 ## 关闭方式
 

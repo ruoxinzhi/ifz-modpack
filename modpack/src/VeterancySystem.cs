@@ -320,9 +320,15 @@ namespace IFZ.ModPack
                 BindingFlags.Public | BindingFlags.Instance);
             if (receiveDamage != null)
             {
+                // Stress is settled from the HP the soldier really lost, so the hook is a
+                // prefix/finalizer pair: armour, immunity and a protector all end without any
+                // HP loss and must not raise stress (the same rule as the Anchor wound count).
                 Harmony.Patch(receiveDamage, new HarmonyMethod(
-                    typeof(VeterancyPatches).GetMethod("ReceiveDamagePrefix",
-                        BindingFlags.Public | BindingFlags.Static)), null);
+                        typeof(VeterancyPatches).GetMethod("ReceiveDamagePrefix",
+                            BindingFlags.Public | BindingFlags.Static)),
+                    null, null, new HarmonyMethod(
+                        typeof(VeterancyPatches).GetMethod("ReceiveDamageFinalizer",
+                            BindingFlags.Public | BindingFlags.Static)));
                 applied++;
             }
 
@@ -412,9 +418,15 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.VerboseInfo("veterancy kill hook: " + e.Message); }
         }
 
-        /// <summary>Every wound adds stress; passing the threshold triggers shell shock.</summary>
-        public static void ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith = null, object[] __args = null)
+        /// <summary>
+        /// Samples the soldier's HP before the native settlement. Armour, immunity and a
+        /// protector all end without this character losing HP, so nominal damage is not stress
+        /// yet - the finalizer turns the real difference into stress.
+        /// </summary>
+        public static void ReceiveDamagePrefix(object __instance, ref float dmg, out object[] __state,
+                                               object attackedWith = null, object[] __args = null)
         {
+            __state = null;
             if (!_applied || _s == null || !NetPatches.WorldAuthority
                 || __instance == null || dmg <= 0f) return;
             if (!NativeCompatibility.DamageAllowed(__instance, attackedWith, __args)) return;
@@ -424,8 +436,27 @@ namespace IFZ.ModPack
                 GameBridge.Track(__instance);
                 object health = GameBridge.HealthOf(__instance);
                 if (health == null) return;
+                __state = new object[] { health, GameBridge.HpOf(health) };
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("veterancy stress hook: " + e.Message); }
+        }
+
+        /// <summary>
+        /// Every real wound adds stress; passing the threshold triggers shell shock. A blocked
+        /// hit, a hit handed to a protector and overkill beyond the last HP point all settle to
+        /// what the soldier actually lost.
+        /// </summary>
+        public static void ReceiveDamageFinalizer(object __instance, object[] __state)
+        {
+            if (__state == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __instance == null) return;
+            try
+            {
+                object health = __state[0];
+                float lost = (float)__state[1] - GameBridge.HpOf(health);
+                if (lost <= 0f) return;
                 float maxHp = GameBridge.MaxHpOf(health);
-                if (VeterancyControl.AddStress(health, __instance, dmg, maxHp, GameBridge.Now, _s))
+                if (VeterancyControl.AddStress(health, __instance, lost, maxHp, GameBridge.Now, _s))
                 {
                     ModPackLog.Info("shell shock: soldier pinned under fire ("
                                     + _s.ShellShockSeconds.ToString("0") + "s)");

@@ -25,6 +25,7 @@ public static class ExpeditionNativeRegressionTests
             hosting.SetValue(null, false);
             UnityEngine.Random.Value = 0f;
             NativeWoundAndInfection(check);
+            ConfiguredSeverity(check);
             LethalWound(check);
             FailedWound(check);
             PlayerOnly(check);
@@ -57,7 +58,9 @@ public static class ExpeditionNativeRegressionTests
         });
         Field("_infection").SetValue(null, new InfectionSection { Enabled = infectionEnabled });
         Field("_subtractHp").SetValue(null, damage);
-        Field("_woundReason").SetValue(null, SubtractionHpReason.Enemy);
+        // Production resolves the unattributed reason; an expedition mishap must not be
+        // credited to an enemy kill.
+        Field("_woundReason").SetValue(null, SubtractionHpReason.None);
         Field("_hqController").SetValue(null, null);
     }
 
@@ -73,13 +76,33 @@ public static class ExpeditionNativeRegressionTests
         check("Expedition native damage: a completed sweep subtracts HP and records its injury and infection",
             Math.Abs(player.Health.Hp - 85f) < 0.001f
                 && player.Health.HealthSubtractedCalls == 1
-                && player.Health.LastDeathReason == SubtractionHpReason.Enemy
+                && player.Health.LastDeathReason == SubtractionHpReason.None
                 && player.Health.DeathCallbacks == 0
                 && ExpeditionControl.SweepsFinished == 1 && ExpeditionControl.Injuries == 1
                 && ExpeditionControl.Infections == 1 && infection != null
                 && object.ReferenceEquals(infection.Character, player),
             "hp=" + player.Health.Hp + " nativeCalls=" + player.Health.HealthSubtractedCalls
                 + " injuries=" + ExpeditionControl.Injuries + " infections=" + ExpeditionControl.Infections);
+    }
+
+    private static void ConfiguredSeverity(Action<string, bool, string> check)
+    {
+        Prepare(NativeDamage, true);
+        Field("_infection").SetValue(null, new InfectionSection { Enabled = true, SeverityPerBite = 0.4f });
+        Character configured = new Character("Player");
+        ExpeditionPatches.ScavengeFinishedPostfix(new Tile(configured));
+        InfectionCase infection = InfectionControl.Get(configured.Health);
+        float severity = infection == null ? 0f : infection.Severity;
+
+        Prepare(NativeDamage, true);
+        Field("_infection").SetValue(null, new InfectionSection { Enabled = true, SeverityPerBite = 0f });
+        Character zero = new Character("Player");
+        ExpeditionPatches.ScavengeFinishedPostfix(new Tile(zero));
+        bool zeroBlocked = InfectionControl.Get(zero.Health) == null && ExpeditionControl.Infections == 0;
+
+        check("Expedition native damage: the infection follows the configured bite severity",
+            Math.Abs(severity - 0.4f) < 0.001f && zeroBlocked,
+            "severity=" + severity + " zeroBlocked=" + zeroBlocked);
     }
 
     private static void LethalWound(Action<string, bool, string> check)

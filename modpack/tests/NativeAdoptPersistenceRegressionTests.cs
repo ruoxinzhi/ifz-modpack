@@ -250,7 +250,16 @@ public static class NativeAdoptPersistenceRegressionTests
         }
     }
 
-    public sealed class NativeRooms : Controllers.StockroomsController { public void TryAddStockroom(object building) { } }
+    public sealed class NativeRooms : Controllers.StockroomsController
+    {
+        public readonly HashSet<object> Stockrooms = new HashSet<object>();
+        public int RemovedStockrooms;
+        public void TryAddStockroom(object building) { }
+        private void RemoveStockroom(object structure)
+        {
+            if (Stockrooms.Remove(structure)) RemovedStockrooms++;
+        }
+    }
     public sealed class NativeState { public NativeRooms Purse; }
     public sealed class NativeMachine
     {

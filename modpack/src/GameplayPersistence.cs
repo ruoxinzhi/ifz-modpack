@@ -21,6 +21,7 @@ namespace IFZ.ModPack
         public SpecializationProgress Specialization;
         public FactionProgress Faction;
         public Dictionary<string, FactionProgress> FactionColonies;
+        public CombatProgress Combat;
         public MinefieldProgress Minefield;
         public DecoyProgress Decoy;
         public List<SquadDeploymentProgress> Deployments;
@@ -124,6 +125,24 @@ namespace IFZ.ModPack
     {
         public string Id;
         public int RangedKills, MeleeKills, Hits, Role;
+    }
+
+    [Serializable]
+    public sealed class CombatProgress
+    {
+        public List<CombatProgressEntry> People = new List<CombatProgressEntry>();
+    }
+
+    [Serializable]
+    public sealed class CombatProgressEntry
+    {
+        public string Id;
+        public List<float> WoundDps = new List<float>();
+        public List<float> WoundRemaining = new List<float>();
+        public int Stagger;
+        public int MagazineShots;
+        public float ReloadRemaining;
+        public float LastStandRemaining;
     }
 
     [Serializable]
@@ -397,7 +416,8 @@ namespace IFZ.ModPack
                     var progress = new GameplayProgress
                     {
                         Infection = InfectionControl.Capture(now), Veterancy = VeterancyControl.Capture(now),
-                        Specialization = SpecControl.Capture(), Faction = FactionControl.CaptureFor(GameplayColonies.HostOwner),
+                        Specialization = SpecControl.Capture(), Combat = CombatPatches.Capture(now),
+                        Faction = FactionControl.CaptureFor(GameplayColonies.HostOwner),
                         FactionColonies = FactionControl.CaptureAll(),
                         Minefield = MinefieldControl.Capture(now),
                         Decoy = DecoyControl.Capture(now),
@@ -867,6 +887,8 @@ namespace IFZ.ModPack
                 if (config.Infection != null && config.Infection.Enabled) InfectionControl.Restore(progress.Infection, index, now);
                 if (config.Veterancy != null && config.Veterancy.Enabled) VeterancyControl.Restore(progress.Veterancy, index, now);
                 if (config.Specialization != null && config.Specialization.Enabled) SpecControl.Restore(progress.Specialization, index);
+                if (config.Combat != null && config.Combat.Enabled) CombatPatches.Restore(progress.Combat, index, now);
+                else CombatPatches.ResetSession();
                 if (config.Faction != null && config.Faction.Enabled)
                     FactionControl.RestoreAll(progress.FactionColonies, progress.Faction, day, config.Faction);
                 if (config.Minefield != null && config.Minefield.Enabled) MinefieldControl.Restore(progress.Minefield, now);
@@ -1039,6 +1061,26 @@ namespace IFZ.ModPack
                 if (entry == null || !IdValid(entry.Id, ids) || entry.RangedKills < 0 || entry.MeleeKills < 0
                     || entry.Hits < 0 || entry.Role < 0 || entry.Role > 3)
                     throw new InvalidDataException("Invalid specialization character");
+            CombatProgress combat = data.Combat;
+            if (combat != null)
+            {
+                if (combat.People == null || combat.People.Count > 100000)
+                    throw new InvalidDataException("Invalid combat progress");
+                ids.Clear();
+                foreach (CombatProgressEntry entry in combat.People)
+                {
+                    if (entry == null || !IdValid(entry.Id, ids) || entry.Stagger < 0 || entry.Stagger > 1000000
+                        || entry.MagazineShots < 0 || entry.MagazineShots > 1000000
+                        || !Nonnegative(entry.ReloadRemaining) || !Nonnegative(entry.LastStandRemaining)
+                        || entry.WoundDps == null || entry.WoundRemaining == null
+                        || entry.WoundDps.Count != entry.WoundRemaining.Count || entry.WoundDps.Count > 64)
+                        throw new InvalidDataException("Invalid combat character");
+                    for (int i = 0; i < entry.WoundDps.Count; i++)
+                        if (!Nonnegative(entry.WoundDps[i]) || !Nonnegative(entry.WoundRemaining[i])
+                            || entry.WoundDps[i] > 1000000f || entry.WoundRemaining[i] > 1000000f)
+                            throw new InvalidDataException("Invalid combat wound");
+                }
+            }
             ValidateFaction(faction);
             if (data.FactionColonies != null)
             {

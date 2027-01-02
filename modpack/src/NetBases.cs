@@ -118,6 +118,26 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
+        /// Retire an old home without tombstoning its building. The building becomes
+        /// ordinary city property again, so no ownerless base row remains to poison
+        /// roster visibility or later saves.
+        /// </summary>
+        public static bool Release(string key, string owner)
+        {
+            Base b;
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(owner)
+                || !ByKey.TryGetValue(key, out b) || b.Owner != owner) return false;
+            b.Alive = false;
+            b.FallenDay = -1;
+            b.Owner = null;
+            b.Structure = null;
+            ByKey.Remove(key);
+            Bases.Remove(b);
+            Revision++;
+            return true;
+        }
+
+        /// <summary>
         /// Hand a standing base to another seat after its native warehouse and work
         /// consumers accept the transfer. One base per owner still holds: the capturer's
         /// old base is retired only after that transfer succeeds.

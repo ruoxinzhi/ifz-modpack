@@ -431,6 +431,58 @@ internal static class FunctionalMovementAuditRegressionTests
         NetOrders.GroundOrderPrefix(group.OrdersHandlers, native, true, true, true, ref submitted);
         check("Movement audit: native simulation outside a player ground click cannot echo a network move",
             sent == 1, "sent=" + sent);
+        var previous = NetOrders.SendIntent;
+        NetOrders.Intent entry = null;
+        NetOrders.SendIntent = command => entry = command;
+        var start = typeof(NetOrders).GetMethod("AreaSearchPrefix");
+        object[] parameters = { false };
+        start?.Invoke(null, parameters);
+        try
+        {
+            bool localEntry = NetOrders.GroundOrderPrefix(group.OrdersHandlers,
+                new Gameplay.Units.Orders.MoveToBuildingOrder(new Building()), false, true, true, ref submitted);
+            NetOrders.GroundOrderPrefix(group.OrdersHandlers, native, false, true, true, ref submitted);
+            check("Loot: Shift area selection queues both building and ground orders on the host, not a local search",
+                !localEntry && entry != null && entry.StructureKey == "movement-entry" && entry.Queued
+                && entry.Handle == handle && sent == 2 && forwarded.Queued && forwarded.X == 51f,
+                "ground sends=" + sent + " local entry=" + localEntry);
+        }
+        finally
+        {
+            typeof(NetOrders).GetMethod("AreaSearchFinalizer")?.Invoke(null, new object[] { null, parameters[0] });
+            NetOrders.SendIntent = previous;
+        }
+        int afterSearch = sent;
+        NetOrders.GroundOrderPrefix(group.OrdersHandlers, native, false, true, true, ref submitted);
+        check("Loot: completion of the area job ends command forwarding", sent == afterSearch, "sends=" + sent);
+        var scenes = typeof(Zenject.SceneContext);
+        UnityEngine.Object[] savedScenes;
+        bool hadScenes = UnityEngine.Resources.All.TryGetValue(scenes, out savedScenes);
+        try
+        {
+            var scene = new Zenject.SceneContext();
+            scene.Container.Values[typeof(Controllers.BuildingsController)] =
+                new Controllers.BuildingsController { Buildings = new[] { new Building() } };
+            UnityEngine.Resources.All[scenes] = new UnityEngine.Object[] { scene };
+            GameBridge.ClearResolveCache();
+            NetCoop.NoteSquadOwner(handle, "p1");
+            NetCoop.Enter("p1");
+            group.OrdersHandlers.CheckLoop = true;
+            string refusal = NetOrders.ExecuteIntent(new NetOrders.Intent
+            {
+                Kind = NetOrders.AreaEnter, Handle = handle, StructureKey = "movement-entry", Queued = true
+            });
+            var queued = group.OrdersHandlers.LastOrder as Gameplay.Units.Orders.MoveToBuildingOrder;
+            check("Loot: a queued area building search never asks native loop detection to rewind the queue",
+                refusal == null && queued != null && queued.MoveToPosition == null && !group.OrdersHandlers.CheckLoop,
+                "refusal=" + refusal + " loop=" + group.OrdersHandlers.CheckLoop);
+        }
+        finally
+        {
+            if (hadScenes) UnityEngine.Resources.All[scenes] = savedScenes;
+            else UnityEngine.Resources.All.Remove(scenes);
+            GameBridge.ClearResolveCache();
+        }
         state = false; NetOrders.MoveInputPrefix(controller, new Vector3(), ref state);
         NetOrders.SendGround = m => false;
         bool rejected = !NetOrders.GroundOrderPrefix(group.OrdersHandlers, native, true, true, true, ref submitted);
