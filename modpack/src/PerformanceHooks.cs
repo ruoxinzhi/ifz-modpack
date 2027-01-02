@@ -388,6 +388,9 @@ namespace IFZ.ModPack
         {
             if (_minRepathInterval <= 0f || __instance == null) return true;
             float now = GameBridge.Now;
+            // 0 is GameBridge's "clock unknown" sentinel. Suppressing on it would pin the
+            // cadence at 0 and reject every later A* request for the life of the session.
+            if (now <= 0f) return true;
             RepathCadence cadence;
             if (!LastRepath.TryGetValue(__instance, out cadence))
             {

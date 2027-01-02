@@ -87,7 +87,9 @@ namespace IFZ.ModPack
         {
             if (!_bound || _speed == null || !_frozen) return;
             try { _speed.SetValue(null, _remembered <= 0f ? 1f : _remembered, null); }
-            catch (Exception) { }
+            catch (Exception e) { ModPackLog.Warn("guest world thaw failed: " + e.Message); }
+            // Clearing the flag stops Guard() from re-freezing, so a rejected write still
+            // leaves the player the native speed keys as a way out.
             _frozen = false;
         }
 

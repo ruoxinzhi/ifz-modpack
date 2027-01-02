@@ -318,6 +318,7 @@ namespace IFZ.ModPack
         {
             if (!Applied || MinefieldControl.Mines.Count == 0 || GameBridge.Paused) return;
             float now = GameBridge.Now;
+            if (now <= 0f) return;   // unknown clock: a 0 sample would park the cursor forever
             if (now < _nextTick) return;
             _nextTick = now + TickSeconds;
             bool armed = false;

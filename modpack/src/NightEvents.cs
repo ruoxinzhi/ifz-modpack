@@ -439,6 +439,7 @@ namespace IFZ.ModPack
             int day = GameBridge.Day;
             int hour = GameBridge.Hour;
             float now = GameBridge.Now;
+            if (now <= 0f) return;   // unknown clock: a 0 sample would read as a save rewind
             DisturbanceDeck.Reanchor(now, day);
             float roll = DeterministicRoll(day, 0.371f);
             float schedule = DeterministicRoll(day, 0.713f);

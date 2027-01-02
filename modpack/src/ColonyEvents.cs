@@ -321,6 +321,7 @@ namespace IFZ.ModPack
             try
             {
                 float now = GameBridge.Now;
+                if (now <= 0f) return;   // unknown clock: effect windows would anchor at 0
                 ColonyEventType type = ColonyEventDirector.OnHour(
                     GameBridge.Day, GameBridge.Hour, now, UnityEngine.Random.value,
                     UnityEngine.Random.value);
@@ -429,7 +430,9 @@ namespace IFZ.ModPack
         public static void SwarmDestroyedPostfix()
         {
             if (!_applied || _s == null || !NetPatches.WorldAuthority) return;
-            try { ColonyEventDirector.OnDefenceSuccess(GameBridge.Now); }
+            float now = GameBridge.Now;
+            if (now <= 0f) return;   // unknown clock: the reprieve window would anchor at 0 and be lost
+            try { ColonyEventDirector.OnDefenceSuccess(now); }
             catch (Exception e) { ModPackLog.VerboseInfo("defence reprieve: " + e.Message); }
         }
 

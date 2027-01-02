@@ -403,7 +403,9 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (!_armed || _s == null || GameplayPersistence.NativeSaveInProgress) return;
-            ContractBoard.Poll(GameBridge.Day, GameBridge.Now);
+            float now = GameBridge.Now;
+            if (now <= 0f) return;   // unknown clock: a 0 sample would cancel the active chore as a rewind
+            ContractBoard.Poll(GameBridge.Day, now);
         }
 
         public static bool Pay(string resource, float amount)
