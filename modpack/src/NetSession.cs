@@ -32,6 +32,9 @@ namespace IFZ.ModPack
         public const float BaselineTimeoutSec = 120f;
         public const float WorldLoadTimeoutSec = 600f;
         private const int MaxMessagesPerTick = 32;
+        // Active-phase frames a handler may reject before the session is given up on.
+        private const int MaxRejectedFrames = 32;
+        private int _rejectedFrames;
         private const int InputPrefixLimit = 8;
         private enum InputWindow { Inactive, SimulationEarly, Early, Regular, SimulationLate, Late }
         private InputWindow _inputWindow;
@@ -1111,10 +1114,23 @@ namespace IFZ.ModPack
                 }
                 catch (Exception e)
                 {
-                    ModPackLog.Warn("net: rejected malformed frame type=" + msg.Type
-                                    + " error=" + e.GetType().Name);
-                    Fail("invalid message");
-                    return;
+                    // A handshake frame is a protocol violation: it still closes its own
+                    // session, which is what the malformed-Hello regression requires.
+                    if (_phase != NetPhase.Active || ++_rejectedFrames > MaxRejectedFrames)
+                    {
+                        ModPackLog.Warn("net: rejected malformed frame type=" + msg.Type
+                                        + " error=" + e.GetType().Name);
+                        Fail("invalid message");
+                        return;
+                    }
+                    // An active frame is length-prefixed and already dequeued, so a bad payload
+                    // or a throwing handler leaves the transport stream in sync. Tearing the
+                    // whole session down turned one unexpected handler exception into a
+                    // disconnect; skip the frame and only give up on a peer that keeps
+                    // producing them.
+                    ModPackLog.Warn("net: skipped frame type=" + msg.Type
+                                    + " error=" + e.GetType().Name + " ("
+                                    + _rejectedFrames + "/" + MaxRejectedFrames + ")");
                 }
                 // 握手拒绝或同步回调离房后，不再处理旧连接队列里的后续消息。
                 if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle
@@ -1453,6 +1469,7 @@ namespace IFZ.ModPack
             _loadingCity = _cityOffered = false;
             _inputWindow = InputWindow.Inactive;
             _messagesLeft = _prefixLeft = 0;
+            _rejectedFrames = 0;
             _hostSaving = false;
             _worldReadySent = _baselineReceived = WorldSynchronized = false;
             _peerWorldReady = false; _worldLoadClock = 0f;
