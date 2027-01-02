@@ -1617,6 +1617,15 @@ namespace IFZ.ModPack
             var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
             foreach (string id in SnapshotIds(seat))
             {
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    // A ledger key with no name can never be restored. It used to abort the
+                    // whole snapshot, and through the net tick's catch the rest of the frame.
+                    lock (InvalidNativeWarnings)
+                        if (InvalidNativeWarnings.Add("<blank id>"))
+                            ModPackLog.Warn("blank purse resource id skipped before save");
+                    continue;
+                }
                 float quantity;
                 if (seat.Native)
                 {
@@ -1624,7 +1633,9 @@ namespace IFZ.ModPack
                         throw new InvalidDataException("Native purse container is unavailable");
                     quantity = Convert.ToSingle(_getQuantity.Invoke(container, new[] { Res(id) }),
                         CultureInfo.InvariantCulture);
-                    if (forSave && (float.IsNaN(quantity) || float.IsInfinity(quantity) || quantity < 0f))
+                    // A read must not abort its caller either: SnapshotResources() feeds the
+                // co-op snapshot and used to throw on the same corrupt value it warns about.
+                if (float.IsNaN(quantity) || float.IsInfinity(quantity) || quantity < 0f)
                     {
                         lock (InvalidNativeWarnings)
                             if (InvalidNativeWarnings.Add(id))
@@ -1635,6 +1646,16 @@ namespace IFZ.ModPack
                 else
                 {
                     seat.Ledger.TryGetValue(id, out quantity);
+                    // The native branch normalised a corrupt reading before it was saved; the
+                    // ledger branch did not, so one bad entry threw out of the capture and
+                    // took the caller's frame with it. Same treatment, same one-time warning.
+                    if (float.IsNaN(quantity) || float.IsInfinity(quantity) || quantity < 0f)
+                    {
+                        lock (InvalidNativeWarnings)
+                            if (InvalidNativeWarnings.Add("ledger:" + id))
+                                ModPackLog.Warn("invalid ledger resource normalized to zero before save: " + id);
+                        quantity = 0f;
+                    }
                 }
                 ValidateSavedResource(id, quantity);
                 snapshot[id] = quantity;
@@ -1724,7 +1745,7 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrWhiteSpace(id) || float.IsNaN(quantity)
                 || float.IsInfinity(quantity) || quantity < 0f)
-                throw new InvalidDataException("Invalid saved purse resource quantity");
+                throw new InvalidDataException("Invalid saved purse resource quantity: " + id);
         }
 
         public static void RestorePurses(Dictionary<string, Dictionary<string, float>> purses)
@@ -1743,7 +1764,7 @@ namespace IFZ.ModPack
                     {
                         if (string.IsNullOrWhiteSpace(resource.Key) || float.IsNaN(resource.Value)
                             || float.IsInfinity(resource.Value) || resource.Value < 0f)
-                            throw new InvalidDataException("Invalid purse resource quantity");
+                            throw new InvalidDataException("Invalid purse resource quantity: " + resource.Key);
                         Set(resource.Key, resource.Value);
                     }
                 }

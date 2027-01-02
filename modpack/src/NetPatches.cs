@@ -1482,6 +1482,26 @@ namespace IFZ.ModPack
             }
         }
 
+        private const float PerfReportSeconds = 30f;
+        private static float _perfReportClock;
+
+        /// <summary>
+        /// A subsystem threw. The rest of the frame still runs, so one broken reader cannot
+        /// silently stop every other sync path for the rest of the session.
+        /// </summary>
+        private static void NoteTickStage(string key, Exception e)
+        {
+            try { ModPackLog.Warn("net tick stage " + key + ": " + e.Message); }
+            catch (Exception) { }
+        }
+
+        /// <summary>Run one tick stage; a throw inside it is reported, not propagated.</summary>
+        private static void Guard(string key, Action body)
+        {
+            try { body(); }
+            catch (Exception e) { NoteTickStage(key, e); }
+        }
+
         public static void Tick()
         {
             DrainMainThreadWork();
@@ -1509,6 +1529,10 @@ namespace IFZ.ModPack
                 }
                 return;
             }
+            // Half a minute apart, and only inside a room: a single player never uploads a
+            // sync cost report, and the sample itself is a few microseconds of sorting.
+            if (SessionActive && NetCadence.Due(ref _perfReportClock, Time.unscaledDeltaTime, PerfReportSeconds))
+                NetPerf.ReportToTelemetry(_hosting ? "host" : "guest");
             try { TickInner(); }
             catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
         }
@@ -1696,34 +1720,52 @@ namespace IFZ.ModPack
 
         private static void TickInner()
         {
-            TryPendingSession();
-            ServiceHostBaseRegistration();
-            ServiceAccepts();
-            ServiceSteamAccepts();
-            ServiceRelayHosts();
-            LateBind(Time.unscaledDeltaTime);
+            Guard("会话", delegate
+            {
+                TryPendingSession();
+                ServiceHostBaseRegistration();
+                ServiceAccepts();
+                ServiceSteamAccepts();
+                ServiceRelayHosts();
+                LateBind(Time.unscaledDeltaTime);
+            });
 
             NetPerf.Begin();
-            NetBuild.BeginReplicaBatch();
-            try { PumpSessions(Time.unscaledDeltaTime); }
-            finally { NetBuild.EndReplicaBatch(); }
-            NetPerf.End("收包");
-            ServiceGuestCityLoad();
-            ExpirePendingOrders();
+            try
+            {
+                NetBuild.BeginReplicaBatch();
+                try { PumpSessions(Time.unscaledDeltaTime); }
+                finally { NetBuild.EndReplicaBatch(); }
+            }
+            catch (Exception e) { NoteTickStage("收包", e); }
+            finally { NetPerf.End("收包"); }
+            Guard("载入", delegate { ServiceGuestCityLoad(); ExpirePendingOrders(); });
             NetPerf.Begin();
-            NetView.Tick(Time.unscaledDeltaTime);
-            NetPlayerView.Tick();
-            NetPerf.End("视图");
+            try
+            {
+                NetView.Tick(Time.unscaledDeltaTime);
+                NetPlayerView.Tick();
+            }
+            catch (Exception e) { NoteTickStage("视图", e); }
+            finally { NetPerf.End("视图"); }
             NetPerf.Begin();
-            NetVision.Tick(Time.unscaledDeltaTime);
-            NetPerf.End("视野");
+            try
+            {
+                NetVision.Tick(Time.unscaledDeltaTime);
+            }
+            catch (Exception e) { NoteTickStage("视野", e); }
+            finally { NetPerf.End("视野"); }
             if (_hosting && NetVision.Active)
             {
                 NetPerf.Begin();
-                NetAssetVision.Tick();
-                NetPerf.End("资产视野");
+                try
+                {
+                    NetAssetVision.Tick();
+                }
+                catch (Exception e) { NoteTickStage("资产视野", e); }
+                finally { NetPerf.End("资产视野"); }
             }
-            ServiceReconnect();
+            Guard("重连", ServiceReconnect);
 
             if (!SessionActive)
             {
@@ -1749,114 +1791,166 @@ namespace IFZ.ModPack
             if (_hosting)
             {
                 NetPerf.Begin();
-                ExpireAwaySeats();
-                HostBroadcast(Time.unscaledDeltaTime);
-                NetPerf.End("广播");
+                try
+                {
+                    ExpireAwaySeats();
+                    HostBroadcast(Time.unscaledDeltaTime);
+                }
+                catch (Exception e) { NoteTickStage("广播", e); }
+                finally { NetPerf.End("广播"); }
 
                 // World-level work runs once, no matter how many seats there are. It used
                 // to sit inside the per-seat loop and only stayed single because the shared
                 // clock happened to be reset by the first seat - an accident, not a design.
                 NetPerf.Begin();
-                SyncBuildings(Time.unscaledDeltaTime);
-                NetPerf.End("建筑同步");
+                try
+                {
+                    SyncBuildings(Time.unscaledDeltaTime);
+                }
+                catch (Exception e) { NoteTickStage("建筑同步", e); }
+                finally { NetPerf.End("建筑同步"); }
 
                 // One pass for the whole room. Each site and claim carries its owner, so the
                 // tick no longer has to be run once per seat with the rest filtered out -
                 // that was O(seats x rows) even after the filtering fix.
                 NetLabor.BeginFrame();
                 NetPerf.Begin();
-                List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
-                if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
-                NetCoop.RetireNative(NetBuild.DrainRetired());
-                NetPerf.End("工地");
+                try
+                {
+                    List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
+                    if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
+                    NetCoop.RetireNative(NetBuild.DrainRetired());
+                }
+                catch (Exception e) { NoteTickStage("工地", e); }
+                finally { NetPerf.End("工地"); }
 
+                // Declared outside the stage: the broadcast below still needs it when the
+                // adoption pass itself throws.
+                List<BuildingOp> adoptedAll = null;
                 NetPerf.Begin();
-                List<BuildingOp> adoptedAll = NetAdopt.Tick(Time.unscaledDeltaTime);
-                NetPerf.End("接管");
+                try
+                {
+                    adoptedAll = NetAdopt.Tick(Time.unscaledDeltaTime);
+                }
+                catch (Exception e) { NoteTickStage("接管", e); }
+                finally { NetPerf.End("接管"); }
 
                 // Job queues are per colony and usually empty; only pay the seat switch
                 // when somebody is actually waiting on a job.
-                if (NetCoop.HasPendingJobs)
+                Guard("全房作业", delegate
                 {
-                    List<string> seats = NetRoom.Owners;
-                    for (int seat = 0; seat < seats.Count; seat++)
+                    if (NetCoop.HasPendingJobs)
                     {
-                        NetCoop.Enter(seats[seat]);
-                        try { NetCoop.TickJobs(GameBridge.Now, CoopEnv()); }
-                        finally { NetCoop.Exit(); }
+                        List<string> seats = NetRoom.Owners;
+                        for (int seat = 0; seat < seats.Count; seat++)
+                        {
+                            NetCoop.Enter(seats[seat]);
+                            try { NetCoop.TickJobs(GameBridge.Now, CoopEnv()); }
+                            finally { NetCoop.Exit(); }
+                        }
                     }
-                }
+                });
                 if (adoptedAll != null && adoptedAll.Count > 0)
                     NetRoom.Broadcast(NetCmd.EncBuildings(adoptedAll));
 
                 NetPerf.Begin();
-                NetBasesPatches.Watch();
-                NetPerf.End("基地");
+                try
+                {
+                    NetBasesPatches.Watch();
+                }
+                catch (Exception e) { NoteTickStage("基地", e); }
+                finally { NetPerf.End("基地"); }
                 if (_rosterBaseRevision != NetBases.Revision
                     || _rosterOwnershipRevision != NetCoop.OwnershipRevision)
                 {
                     NetPerf.Begin();
-                    BroadcastRoster();
-                    NetPerf.End("名册");
-                }
-                NetPerf.Begin();
-                NetPvp.Tick(GameBridge.Now);
-                NetPerf.End("掠夺");
-                NetPerf.Begin();
-                NetTradeConsent.Tick(Time.unscaledTime);
-                NetTrade.Tick(GameBridge.Now);
-                NetPerf.End("车队");
-                NetPerf.Begin();
-                NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
-                NetPerf.End("辖区");
-                NetPerf.Begin();
-                NetObjective.Tick(GameBridge.Day * 24 + GameBridge.Hour,
-                                  NetPeerRegistry.ActiveCount);
-                NetPerf.End("全房任务");
-                NetPerf.Begin();
-                // Capture pressure counts game seconds, not wall clock: pausing the game
-                // must pause a siege as well.
-                float warNow = GameBridge.Now;
-                float warDt = _warClock < 0f ? 0f : warNow - _warClock;
-                if (warDt < 0f) warDt = 0f;
-                _warClock = warNow;
-                NetWar.Tick(warDt);
-                NetEnding.Track(GameBridge.Day, NetObjective.Completed);
-                NetMessage report = NetEnding.PollReport(Time.unscaledDeltaTime);
-                if (report != null) NetRoom.Broadcast(report);
-                // 里程碑：撑过第 3/7/14/21 天，全房每人一份补给。房主判定并广播，
-                // 读档跨了多天就逐个补发（跳过任何一个都像是漏了）。
-                List<int> reachedMarks = NetMilestone.Tick(GameBridge.Day);
-                for (int mi = 0; mi < reachedMarks.Count; mi++)
-                {
-                    int hitDay = reachedMarks[mi];
-                    PayMilestone(NetMilestone.RewardFor(hitDay));
-                    string markText = NetMilestone.NoticeText(hitDay);
-                    NetEvents.Emit(NetEvents.Milestone, "", "", markText);
-                    PushNotice(markText, 20f);
-                }
-                if (warNow - _eventClock >= 5f)
-                {
-                    _eventClock = warNow;
-                    IReadOnlyList<NetBases.Base> watched = NetBases.All;
-                    for (int s = 0; s < watched.Count; s++)
+                    try
                     {
-                        NetBases.Base wb = watched[s];
-                        if (wb == null || !wb.Alive) continue;
-                        string by = NetWar.AttackerOn(wb.Key);
-                        float p = NetWar.PressureOn(wb.Key);
-                        if (string.IsNullOrEmpty(by) || p <= 0f) continue;
-                        NetEvents.Emit(NetEvents.Siege, by, wb.Owner,
-                                       p.ToString("0") + "/" + NetWar.CaptureSeconds.ToString("0") + " 秒");
+                        BroadcastRoster();
+                    }
+                    catch (Exception e) { NoteTickStage("名册", e); }
+                    finally { NetPerf.End("名册"); }
+                }
+                NetPerf.Begin();
+                try
+                {
+                    NetPvp.Tick(GameBridge.Now);
+                }
+                catch (Exception e) { NoteTickStage("掠夺", e); }
+                finally { NetPerf.End("掠夺"); }
+                NetPerf.Begin();
+                try
+                {
+                    NetTradeConsent.Tick(Time.unscaledTime);
+                    NetTrade.Tick(GameBridge.Now);
+                }
+                catch (Exception e) { NoteTickStage("车队", e); }
+                finally { NetPerf.End("车队"); }
+                NetPerf.Begin();
+                try
+                {
+                    NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
+                }
+                catch (Exception e) { NoteTickStage("辖区", e); }
+                finally { NetPerf.End("辖区"); }
+                NetPerf.Begin();
+                try
+                {
+                    NetObjective.Tick(GameBridge.Day * 24 + GameBridge.Hour,
+                                      NetPeerRegistry.ActiveCount);
+                }
+                catch (Exception e) { NoteTickStage("全房任务", e); }
+                finally { NetPerf.End("全房任务"); }
+                NetPerf.Begin();
+                try
+                {
+                    // Capture pressure counts game seconds, not wall clock: pausing the game
+                    // must pause a siege as well.
+                    float warNow = GameBridge.Now;
+                    float warDt = _warClock < 0f ? 0f : warNow - _warClock;
+                    if (warDt < 0f) warDt = 0f;
+                    _warClock = warNow;
+                    NetWar.Tick(warDt);
+                    NetEnding.Track(GameBridge.Day, NetObjective.Completed);
+                    NetMessage report = NetEnding.PollReport(Time.unscaledDeltaTime);
+                    if (report != null) NetRoom.Broadcast(report);
+                    // 里程碑：撑过第 3/7/14/21 天，全房每人一份补给。房主判定并广播，
+                    // 读档跨了多天就逐个补发（跳过任何一个都像是漏了）。
+                    List<int> reachedMarks = NetMilestone.Tick(GameBridge.Day);
+                    for (int mi = 0; mi < reachedMarks.Count; mi++)
+                    {
+                        int hitDay = reachedMarks[mi];
+                        PayMilestone(NetMilestone.RewardFor(hitDay));
+                        string markText = NetMilestone.NoticeText(hitDay);
+                        NetEvents.Emit(NetEvents.Milestone, "", "", markText);
+                        PushNotice(markText, 20f);
+                    }
+                    if (warNow - _eventClock >= 5f)
+                    {
+                        _eventClock = warNow;
+                        IReadOnlyList<NetBases.Base> watched = NetBases.All;
+                        for (int s = 0; s < watched.Count; s++)
+                        {
+                            NetBases.Base wb = watched[s];
+                            if (wb == null || !wb.Alive) continue;
+                            string by = NetWar.AttackerOn(wb.Key);
+                            float p = NetWar.PressureOn(wb.Key);
+                            if (string.IsNullOrEmpty(by) || p <= 0f) continue;
+                            NetEvents.Emit(NetEvents.Siege, by, wb.Owner,
+                                           p.ToString("0") + "/" + NetWar.CaptureSeconds.ToString("0") + " 秒");
+                        }
                     }
                 }
-                NetPerf.End("围攻");
+                catch (Exception e) { NoteTickStage("围攻", e); }
+                finally { NetPerf.End("围攻"); }
                 if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
                     ModPackLog.Warn("all bases lost");
-                NetHeadquarters.Tick();
+                Guard("总部", NetHeadquarters.Tick);
             }
             else
             {
+              Guard("客机", delegate
+              {
                 _sinceDelta += Time.unscaledDeltaTime;
                 if (!_guestReadySent && _guestCityLoad == null && GameStarted() && !SceneSwitching()
                     && (_session.OfferedFingerprint == 0 || MapFingerprint() == _session.OfferedFingerprint))
@@ -1879,14 +1973,15 @@ namespace IFZ.ModPack
                 NetGroups.ApplyPending();
                 NetHorde.ApplyPending();
                 NetStructureOrders.ApplyPending();
+              });
             }
 
-            NetAreaWorks.Tick();
-            NetVehicleRepairs.Tick();
-            NetConstructionOrders.Tick();
-            if (_hosting) NetLoot.Tick(Time.unscaledTime);
-            NetPower.Tick();
-            if (NetView.HudRefreshDue(Time.unscaledDeltaTime)) RefreshHud();
+            Guard("辖区作业", NetAreaWorks.Tick);
+            Guard("载具维修", NetVehicleRepairs.Tick);
+            Guard("施工指令", NetConstructionOrders.Tick);
+            if (_hosting) Guard("战利品", delegate { NetLoot.Tick(Time.unscaledTime); });
+            Guard("电力", NetPower.Tick);
+            if (NetView.HudRefreshDue(Time.unscaledDeltaTime)) Guard("HUD", RefreshHud);
         }
 
         /// <summary>
@@ -4486,6 +4581,7 @@ namespace IFZ.ModPack
             _pendingSession = null;
             _rosterBaseRevision = -1;
             _rosterOwnershipRevision = -1;
+            NetPerf.ReportToTelemetry("close");
             NetPerf.Reset();
             transportCleared = true;
             }
@@ -4591,6 +4687,7 @@ namespace IFZ.ModPack
             TryTransportCleanup("peer presence", NetPeerRegistry.DeactivateAll);
             _awaySeats.Clear();
             _rosterBaseRevision = _rosterOwnershipRevision = -1;
+            NetPerf.ReportToTelemetry("close");
             NetPerf.Reset();
             TryTransportCleanup("moderation state", delegate { NetAdmin.Save(AssetDir()); });
             TryTransportCleanup("native panel", delegate { NativePanelInject.SetLine(""); });
@@ -5530,20 +5627,32 @@ namespace IFZ.ModPack
         {
             BroadcastClock();
             NetPerf.Begin();
-            NetStructureOrders.Tick(dt, NetRoom.Broadcast);
-            NetPerf.End("指令");
+            try
+            {
+                NetStructureOrders.Tick(dt, NetRoom.Broadcast);
+            }
+            catch (Exception e) { NoteTickStage("指令", e); }
+            finally { NetPerf.End("指令"); }
             NetPerf.Begin();
-            NetHost.AttributePlayerSquads();
-            NetPerf.End("归属");
+            try
+            {
+                NetHost.AttributePlayerSquads();
+            }
+            catch (Exception e) { NoteTickStage("归属", e); }
+            finally { NetPerf.End("归属"); }
             // Native events can create waves without SpawnSwarm. Bounded resync also
             // repairs pre-load packets and announces retired waves to every guest.
             if (NetCadence.Due(ref _hordeClock, dt, .5f))
             {
                 NetPerf.Begin();
-                foreach (WaveState wave in NetHorde.Collect(true))
-                    NetRoom.Broadcast(NetCmd.EncWave(wave));
-                NetRoom.Broadcast(NetHorde.CollectVirtualGroups());
-                NetPerf.End("波次");
+                try
+                {
+                    foreach (WaveState wave in NetHorde.Collect(true))
+                        NetRoom.Broadcast(NetCmd.EncWave(wave));
+                    NetRoom.Broadcast(NetHorde.CollectVirtualGroups());
+                }
+                catch (Exception e) { NoteTickStage("波次", e); }
+                finally { NetPerf.End("波次"); }
             }
             // squads: check every frame, send at most ~30 times a second. Collect() keeps
             // a baseline and returns only squads that actually changed, so a standing
@@ -5556,14 +5665,18 @@ namespace IFZ.ModPack
             {
                 _groupClock %= 1f / 30f;
                 NetPerf.Begin();
-                List<GroupState> squads = NetGroups.Collect();
-                if (squads.Count > 0)
+                try
                 {
-                    NetMessage update = NetCmd.EncGroups(squads);
-                    update.PreferFast = !NetGroups.LastCollectedNeedsReliable;
-                    NetRoom.Broadcast(update);
+                    List<GroupState> squads = NetGroups.Collect();
+                    if (squads.Count > 0)
+                    {
+                        NetMessage update = NetCmd.EncGroups(squads);
+                        update.PreferFast = !NetGroups.LastCollectedNeedsReliable;
+                        NetRoom.Broadcast(update);
+                    }
                 }
-                NetPerf.End("群组");
+                catch (Exception e) { NoteTickStage("群组", e); }
+                finally { NetPerf.End("群组"); }
             }
             // people: 10 Hz ring sample, so the guest's world follows ours
             _unitClock += dt;
@@ -5571,14 +5684,18 @@ namespace IFZ.ModPack
             {
                 _unitClock %= NetDelta.SendInterval;
                 NetPerf.Begin();
-                List<UnitState> people = NetUnits.Collect();
-                if (people.Count > 0)
+                try
                 {
-                    NetMessage update = NetCmd.EncUnits(people);
-                    update.PreferFast = !NetUnits.LastCollectedNeedsReliable;
-                    NetRoom.Broadcast(update);
+                    List<UnitState> people = NetUnits.Collect();
+                    if (people.Count > 0)
+                    {
+                        NetMessage update = NetCmd.EncUnits(people);
+                        update.PreferFast = !NetUnits.LastCollectedNeedsReliable;
+                        NetRoom.Broadcast(update);
+                    }
                 }
-                NetPerf.End("人员");
+                catch (Exception e) { NoteTickStage("人员", e); }
+                finally { NetPerf.End("人员"); }
             }
             // wounds: check every frame, send at most 20 times a second. NetCombat keeps
             // a per-person baseline and rotates through the roster, so a hit is caught in
@@ -5588,9 +5705,13 @@ namespace IFZ.ModPack
             {
                 _combatClock %= 0.05f;
                 NetPerf.Begin();
-                List<CombatState> wounds = NetCombat.Collect();
-                if (wounds.Count > 0) NetRoom.Broadcast(NetCmd.EncCombat(wounds));
-                NetPerf.End("伤势");
+                try
+                {
+                    List<CombatState> wounds = NetCombat.Collect();
+                    if (wounds.Count > 0) NetRoom.Broadcast(NetCmd.EncCombat(wounds));
+                }
+                catch (Exception e) { NoteTickStage("伤势", e); }
+                finally { NetPerf.End("伤势"); }
             }
             // The raw movement stream predates native unit/group mirrors and
             // no production renderer consumes it. Keep receiving Delta frames
@@ -5605,13 +5726,17 @@ namespace IFZ.ModPack
             {
                 _slowClock %= 0.1f;
                 NetPerf.Begin();
-                List<NetRoom.Entry> peers = NetRoom.Snapshot;
-                if (peers.Count > 0)
+                try
                 {
-                    SharedSlowFields shared = CaptureSharedSlowFields();
-                    for (int i = 0; i < peers.Count; i++) SendSlowStateWithShared(peers[i].Session, false, shared);
+                    List<NetRoom.Entry> peers = NetRoom.Snapshot;
+                    if (peers.Count > 0)
+                    {
+                        SharedSlowFields shared = CaptureSharedSlowFields();
+                        for (int i = 0; i < peers.Count; i++) SendSlowStateWithShared(peers[i].Session, false, shared);
+                    }
                 }
-                NetPerf.End("慢状态");
+                catch (Exception e) { NoteTickStage("慢状态", e); }
+                finally { NetPerf.End("慢状态"); }
             }
         }
 

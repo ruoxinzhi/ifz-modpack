@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using Newtonsoft.Json.Linq;
 
 namespace IFZ.ModPack
 {
@@ -77,6 +78,51 @@ namespace IFZ.ModPack
             return key + " " + (s.TotalMs / s.Calls).ToString("0.00") + "ms"
                    + " 峰 " + s.PeakMs.ToString("0.00") + "ms"
                    + " ×" + s.Calls;
+        }
+
+        private const int MaxReportedKeys = 24;
+
+        /// <summary>
+        /// One telemetry event carrying the per-key totals collected since the last Reset().
+        /// The net tick calls it on a slow cadence and once when a room closes - never per
+        /// frame - so it costs one short sort and a handful of small objects every half
+        /// minute. It runs on the main thread, the same thread that fills the counters, so
+        /// it needs no lock, and every failure is swallowed: a diagnostic must never be able
+        /// to cost the player a frame or a room.
+        /// </summary>
+        public static void ReportToTelemetry(string role)
+        {
+            try
+            {
+                if (Stats.Count == 0) return;
+                float window = Now() - _windowStart;
+                if (window <= 0f) return;
+                var rows = new List<KeyValuePair<string, Stat>>(Stats);
+                rows.Sort(delegate(KeyValuePair<string, Stat> a, KeyValuePair<string, Stat> b)
+                { return b.Value.TotalMs.CompareTo(a.Value.TotalMs); });
+                int count = Math.Min(MaxReportedKeys, rows.Count);
+                var samples = new JArray();
+                for (int i = 0; i < count; i++)
+                {
+                    Stat s = rows[i].Value;
+                    if (s == null || s.Calls == 0) continue;
+                    var row = new JObject();
+                    row["k"] = rows[i].Key;
+                    row["n"] = s.Calls;
+                    row["ms"] = Math.Round((double)s.TotalMs, 2);
+                    row["avg"] = Math.Round((double)s.TotalMs / s.Calls, 4);
+                    row["peak"] = Math.Round((double)s.PeakMs, 2);
+                    samples.Add(row);
+                }
+                if (samples.Count == 0) return;
+                Telemetry.Event("net", "perf", delegate(JObject f)
+                {
+                    f["role"] = role ?? "";
+                    f["window_s"] = Math.Round((double)window, 1);
+                    f["keys"] = samples;
+                });
+            }
+            catch (Exception) { }
         }
 
         /// <summary>All sampled keys, joined for the self-check page.</summary>
